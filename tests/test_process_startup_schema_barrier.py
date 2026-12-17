@@ -5,14 +5,14 @@ import app as worker_app
 import web_app
 
 
-def test_web_factory_runs_unified_schema_barrier(monkeypatch):
+def test_web_factory_runs_read_only_schema_check(monkeypatch):
     calls = []
-    monkeypatch.setattr(worker_app, "initialize_worker_databases", lambda: calls.append("barrier"))
+    monkeypatch.setattr(worker_app, "verify_worker_databases_read_only", lambda: calls.append("read_only"))
 
     created_app = web_app.create_app()
 
     assert created_app is web_app.app
-    assert calls == ["barrier"]
+    assert calls == ["read_only"]
 
 
 def test_deployed_web_process_uses_schema_barrier_factory():

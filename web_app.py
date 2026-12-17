@@ -218,9 +218,9 @@ def create_app() -> Flask:
     directly.  Keeping initialization in the process factory also avoids
     mutating production databases when test code merely imports this module.
     """
-    from app import initialize_worker_databases
+    from app import verify_worker_databases_read_only
 
-    initialize_worker_databases()
+    verify_worker_databases_read_only()
     return app
 
 
@@ -1886,7 +1886,6 @@ def score_trend_api():
     days = max(1, min(days, 30))
 
     scoring = ScoringSystem(db_path=_scoring_db_path())
-    scoring.init_table()
     rows = scoring.get_total_score_trend(symbol, days=days) if symbol else []
     return jsonify(
         {
@@ -1933,7 +1932,6 @@ def score_history_api():
         return jsonify({"error": "开始时间不能晚于结束时间"}), 400
 
     scoring = ScoringSystem(db_path=_scoring_db_path())
-    scoring.init_table()
     bands, _, _, _ = _score_band_context()
     rows = []
     for row in scoring.get_total_score_history(start_ts, end_ts):
@@ -2882,7 +2880,6 @@ def load_scoring_context() -> dict:
         "冷却 Symbol 轮次", lambda: cooldown.get_latest_round_symbols(decision_round_ts=current_round), (0, [])
     )
     scoring_system = ScoringSystem(db_path=_scoring_db_path())
-    load_module("评分表初始化", scoring_system.init_table, None)
     rule_loaders = [
         scoring_system.get_latest_round_scores,
         scoring_system.get_latest_round_scores_close_gt_ma20,
