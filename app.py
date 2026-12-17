@@ -433,6 +433,20 @@ def verify_worker_databases_read_only() -> None:
         verify_database_schema(db_path, read_only=True)
 
 
+def initialize_web_databases_once() -> None:
+    """Create/update schemas once before starting the Gunicorn web workers.
+
+    This is intentionally separate from ``initialize_worker_databases``.
+    Container startup needs the DDL/schema contract, but must not run the
+    expensive full-database integrity scan for every web worker.
+    """
+    lock_path = f"{db_config.SCORING_DB_PATH}.web-schema-init.lock"
+    with db_config.sqlite_access_lock(lock_path, exclusive=True):
+        for db_path, initialize in _database_initializers().items():
+            initialize()
+            verify_database_schema(db_path)
+
+
 def check_worker_databases(
     *, source: str = "periodic_health_check", trigger_exception: BaseException | None = None
 ) -> dict[str, list[str]]:
