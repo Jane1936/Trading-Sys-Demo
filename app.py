@@ -82,6 +82,9 @@ DATABASE_HEALTH_CHECK_INTERVAL_SEC = 5 * 60
 # mounted volume and therefore made telemetry appear to be missing.
 SQLITE_CHECKPOINT_LOG_DIR = os.getenv("SQLITE_CHECKPOINT_LOG_DIR", "logs")
 SQLITE_CHECKPOINT_ALERT_AFTER = int(os.getenv("SQLITE_CHECKPOINT_ALERT_AFTER", "3"))
+SQLITE_CHECKPOINT_PENDING_FRAME_THRESHOLD = int(
+    os.getenv("SQLITE_CHECKPOINT_PENDING_FRAME_THRESHOLD", "10000")
+)
 SQLITE_CHECKPOINT_LOG_RETENTION_DAYS = int(
     os.getenv("SQLITE_CHECKPOINT_LOG_RETENTION_DAYS", "14")
 )
@@ -597,7 +600,7 @@ def collect_sqlite_checkpoint_status() -> None:
     it cannot add checkpoint work to the lower-volume configuration, scoring,
     trading, and auxiliary databases.
     """
-    for db_path in (db_config.BASE_DB_PATH,):
+    for db_path in (db_config.BASE_DB_PATH, db_config.BASE_DATA_CORE_DB_PATH):
         record: dict[str, object] = {
             "event": "sqlite_checkpoint",
             "timestamp_epoch": time.time(),
@@ -616,7 +619,11 @@ def collect_sqlite_checkpoint_status() -> None:
                 raise sqlite3.DatabaseError("wal_checkpoint returned no status")
             busy, log_frames, checkpointed_frames = (int(row[0]), int(row[1]), int(row[2]))
             pending_frames = max(0, log_frames - checkpointed_frames)
-            abnormal = busy != 0 or pending_frames > 0
+            # PASSIVE checkpoints commonly leave a small number of frames
+            # pending while writers are active. Treat only lock contention or
+            # sustained large WAL backlog as abnormal; otherwise normal write
+            # traffic creates false recovery alerts.
+            abnormal = busy != 0 or pending_frames > SQLITE_CHECKPOINT_PENDING_FRAME_THRESHOLD
             record.update(
                 busy=busy,
                 log_frames=log_frames,
