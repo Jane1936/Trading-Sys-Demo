@@ -8,6 +8,9 @@ if [ "$MODE" = "worker" ]; then
 fi
 
 if [ "$MODE" = "web" ]; then
+  # Run schema DDL once in the container before forking Gunicorn workers.
+  # Workers then perform only read-only schema checks in create_app().
+  python -c 'from app import initialize_web_databases_once; initialize_web_databases_once()'
   exec gunicorn \
     -w "${WEB_WORKERS:-2}" \
     --timeout "${WEB_TIMEOUT:-180}" \

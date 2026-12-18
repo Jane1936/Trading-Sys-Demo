@@ -290,6 +290,30 @@ def _database_initializers() -> dict[str, Callable[[], None]]:
     }
 
 
+WEB_DATABASE_PATHS = (
+    db_config.BASE_DB_PATH,
+    db_config.BASE_DATA_CORE_DB_PATH,
+    db_config.CONFIG_DB_PATH,
+    db_config.SCORING_DB_PATH,
+    db_config.MARKET_DB_PATH,
+    db_config.ALPHA_DB_PATH,
+)
+
+
+def _initialize_databases(paths: tuple[str, ...] | None = None) -> None:
+    initializers = _database_initializers()
+    for db_path in paths or tuple(initializers):
+        initialize = initializers[db_path]
+        print(f"schema initialization started db={db_path}", flush=True)
+        try:
+            initialize()
+            verify_database_schema(db_path)
+        except Exception:
+            print(f"schema initialization failed db={db_path}", flush=True)
+            raise
+        print(f"schema initialization completed db={db_path}", flush=True)
+
+
 def _database_schema_requirements() -> dict[str, dict[str, set[str]]]:
     """Return the minimum schema contract required before workers may start.
 
@@ -378,13 +402,23 @@ def _database_schema_requirements() -> dict[str, dict[str, set[str]]]:
     }
 
 
-def verify_database_schema(db_path: str) -> None:
+def verify_database_schema(db_path: str, *, read_only: bool = False) -> None:
     """Fail closed when a configured database has an incomplete schema."""
     requirements = _database_schema_requirements().get(db_path, {})
     if not requirements:
         return
     failures: list[str] = []
-    with db_config.connect_sqlite(db_path) as conn:
+    if read_only:
+        # Do not let a web worker create a missing database or initialize WAL
+        # while it is only performing its startup contract check.
+        if not Path(db_path).is_file():
+            raise RuntimeError(f"SQLite database file is missing: {db_path}")
+        conn = sqlite3.connect(
+            f"file:{Path(db_path).resolve()}?mode=ro", uri=True
+        )
+    else:
+        conn = db_config.connect_sqlite(db_path)
+    with conn:
         for table, required_columns in requirements.items():
             quoted_table = db_config.quote_identifier(table)
             actual_columns = {
@@ -406,10 +440,33 @@ def verify_database_schema(db_path: str) -> None:
 
 def initialize_worker_databases() -> None:
     """Initialize and verify every database before any worker thread starts."""
-    check_worker_databases(source="startup_health_check")
-    for db_path, initialize in _database_initializers().items():
-        initialize()
-        verify_database_schema(db_path)
+    with db_config.sqlite_access_lock(db_config.DATA_DIR + "/.schema-init", exclusive=True):
+        check_worker_databases(source="startup_health_check")
+        _initialize_databases()
+
+
+def verify_worker_databases_read_only() -> None:
+    """Perform only a lightweight, read-only startup contract check.
+
+    Gunicorn workers must not run database integrity checks or schema DDL.
+    Database creation, migrations, and recovery belong to the container's
+    single-process pre-start step or the independent health/recovery worker.
+    """
+    for db_path in WEB_DATABASE_PATHS:
+        print(f"read-only schema verification started db={db_path}", flush=True)
+        verify_database_schema(db_path, read_only=True)
+        print(f"read-only schema verification completed db={db_path}", flush=True)
+
+
+def initialize_web_databases_once() -> None:
+    """Create/update schemas once before starting the Gunicorn web workers.
+
+    This is intentionally separate from ``initialize_worker_databases``.
+    Container startup needs the DDL/schema contract, but must not run the
+    expensive full-database integrity scan for every web worker.
+    """
+    with db_config.sqlite_access_lock(db_config.DATA_DIR + "/.schema-init", exclusive=True):
+        _initialize_databases(WEB_DATABASE_PATHS)
 
 
 def check_worker_databases(
