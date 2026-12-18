@@ -304,8 +304,14 @@ def _initialize_databases(paths: tuple[str, ...] | None = None) -> None:
     initializers = _database_initializers()
     for db_path in paths or tuple(initializers):
         initialize = initializers[db_path]
-        initialize()
-        verify_database_schema(db_path)
+        print(f"schema initialization started db={db_path}", flush=True)
+        try:
+            initialize()
+            verify_database_schema(db_path)
+        except Exception:
+            print(f"schema initialization failed db={db_path}", flush=True)
+            raise
+        print(f"schema initialization completed db={db_path}", flush=True)
 
 
 def _database_schema_requirements() -> dict[str, dict[str, set[str]]]:
@@ -446,8 +452,10 @@ def verify_worker_databases_read_only() -> None:
     Database creation, migrations, and recovery belong to the container's
     single-process pre-start step or the independent health/recovery worker.
     """
-    for db_path in _database_initializers():
+    for db_path in WEB_DATABASE_PATHS:
+        print(f"read-only schema verification started db={db_path}", flush=True)
         verify_database_schema(db_path, read_only=True)
+        print(f"read-only schema verification completed db={db_path}", flush=True)
 
 
 def initialize_web_databases_once() -> None:

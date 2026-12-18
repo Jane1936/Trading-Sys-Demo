@@ -33,6 +33,14 @@ def test_web_initialization_excludes_trading_databases():
     )
 
 
+def test_web_read_only_verification_uses_web_database_paths(monkeypatch):
+    checked = []
+    monkeypatch.setattr(worker_app, "verify_database_schema", lambda path, **kwargs: checked.append((path, kwargs)))
+    worker_app.verify_worker_databases_read_only()
+    assert [path for path, _ in checked] == list(worker_app.WEB_DATABASE_PATHS)
+    assert all(kwargs == {"read_only": True} for _, kwargs in checked)
+
+
 def test_schema_initializers_use_shared_lock(monkeypatch):
     calls = []
 
