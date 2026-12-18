@@ -290,6 +290,24 @@ def _database_initializers() -> dict[str, Callable[[], None]]:
     }
 
 
+WEB_DATABASE_PATHS = (
+    db_config.BASE_DB_PATH,
+    db_config.BASE_DATA_CORE_DB_PATH,
+    db_config.CONFIG_DB_PATH,
+    db_config.SCORING_DB_PATH,
+    db_config.MARKET_DB_PATH,
+    db_config.ALPHA_DB_PATH,
+)
+
+
+def _initialize_databases(paths: tuple[str, ...] | None = None) -> None:
+    initializers = _database_initializers()
+    for db_path in paths or tuple(initializers):
+        initialize = initializers[db_path]
+        initialize()
+        verify_database_schema(db_path)
+
+
 def _database_schema_requirements() -> dict[str, dict[str, set[str]]]:
     """Return the minimum schema contract required before workers may start.
 
@@ -416,10 +434,9 @@ def verify_database_schema(db_path: str, *, read_only: bool = False) -> None:
 
 def initialize_worker_databases() -> None:
     """Initialize and verify every database before any worker thread starts."""
-    check_worker_databases(source="startup_health_check")
-    for db_path, initialize in _database_initializers().items():
-        initialize()
-        verify_database_schema(db_path)
+    with db_config.sqlite_access_lock(db_config.DATA_DIR + "/.schema-init", exclusive=True):
+        check_worker_databases(source="startup_health_check")
+        _initialize_databases()
 
 
 def verify_worker_databases_read_only() -> None:
@@ -440,11 +457,8 @@ def initialize_web_databases_once() -> None:
     Container startup needs the DDL/schema contract, but must not run the
     expensive full-database integrity scan for every web worker.
     """
-    lock_path = f"{db_config.SCORING_DB_PATH}.web-schema-init.lock"
-    with db_config.sqlite_access_lock(lock_path, exclusive=True):
-        for db_path, initialize in _database_initializers().items():
-            initialize()
-            verify_database_schema(db_path)
+    with db_config.sqlite_access_lock(db_config.DATA_DIR + "/.schema-init", exclusive=True):
+        _initialize_databases(WEB_DATABASE_PATHS)
 
 
 def check_worker_databases(
