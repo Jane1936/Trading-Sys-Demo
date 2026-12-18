@@ -58,6 +58,18 @@ def test_schema_initializers_use_shared_lock(monkeypatch):
     assert calls == ["enter", "exit", "enter", "exit"]
 
 
+def test_worker_initialization_does_not_run_integrity_scan(monkeypatch):
+    calls = []
+    monkeypatch.setattr(worker_app, "check_worker_databases", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(worker_app, "_initialize_databases", lambda *args: None)
+    class Lock:
+        def __enter__(self): pass
+        def __exit__(self, *args): pass
+    monkeypatch.setattr(worker_app.db_config, "sqlite_access_lock", lambda *args, **kwargs: Lock())
+    worker_app.initialize_worker_databases()
+    assert calls == []
+
+
 def test_standalone_process_entries_use_unified_schema_barrier():
     for entrypoint in ("app.py", "collector.py", "trading_experiment.py"):
         source = Path(entrypoint).read_text(encoding="utf-8")
