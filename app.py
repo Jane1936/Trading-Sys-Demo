@@ -75,7 +75,8 @@ _universe_lock = threading.Lock()
 _universe_refresh_interval_sec = 12 * 60 * 60
 _universe_refresh_failure_retry_sec = 5 * 60
 _universe_last_refresh_ts = 0.0
-DATABASE_HEALTH_CHECK_INTERVAL_SEC = 5 * 60
+DATABASE_HEALTH_CHECK_INTERVAL_SEC = 10 * 60
+SQLITE_CHECKPOINT_INTERVAL_SEC = 5 * 60
 DATABASE_HEALTH_CHECK_LOCK = threading.Lock()
 DATABASE_HEALTH_CHECK_CURSOR = 0
 DATABASE_HEALTH_CHECK_LAST: dict[str, float] = {}
@@ -609,7 +610,11 @@ def start_database_health_check_task() -> None:
     global DATABASE_HEALTH_CHECK_CURSOR
     while True:
         try:
-            if DATABASE_HEALTH_CHECK_LOCK.acquire(blocking=False):
+            with _active_scoring_processes_lock:
+                scoring_running = any(process.is_alive() for process in _active_scoring_processes.values())
+            if scoring_running:
+                print("SQLite integrity check skipped: scoring round is running", flush=True)
+            elif DATABASE_HEALTH_CHECK_LOCK.acquire(blocking=False):
                 try:
                     paths = tuple(_database_initializers())
                     now = time.monotonic()
@@ -629,10 +634,19 @@ def start_database_health_check_task() -> None:
                     DATABASE_HEALTH_CHECK_LOCK.release()
             else:
                 print("SQLite integrity check skipped: another scan is running", flush=True)
-            collect_sqlite_checkpoint_status()
         except Exception as exc:
             print(f"⚠️ SQLite health check failed: {exc}")
         time.sleep(DATABASE_HEALTH_CHECK_INTERVAL_SEC)
+
+
+def start_sqlite_checkpoint_monitor_task() -> None:
+    """Keep WAL checkpoint telemetry at five-minute cadence independently."""
+    while True:
+        try:
+            collect_sqlite_checkpoint_status()
+        except Exception as exc:
+            print(f"⚠️ SQLite checkpoint monitor failed: {exc}")
+        time.sleep(SQLITE_CHECKPOINT_INTERVAL_SEC)
 
 
 def _checkpoint_file_state(path: str) -> dict[str, object]:
@@ -2155,6 +2169,10 @@ if __name__ == "__main__":
         target=start_database_health_check_task, daemon=True
     )
     database_health_thread.start()
+    sqlite_checkpoint_thread = threading.Thread(
+        target=start_sqlite_checkpoint_monitor_task, daemon=True
+    )
+    sqlite_checkpoint_thread.start()
 
     # 主线程跑 processor task
     start_processor_task(symbols)
