@@ -78,10 +78,6 @@ _universe_last_refresh_ts = 0.0
 DATABASE_HEALTH_CHECK_INTERVAL_SEC = 10 * 60
 SQLITE_CHECKPOINT_INTERVAL_SEC = 5 * 60
 DATABASE_HEALTH_CHECK_LOCK = threading.Lock()
-DATABASE_HEALTH_CHECK_CURSOR = 0
-DATABASE_HEALTH_CHECK_LAST: dict[str, float] = {}
-DATABASE_HEALTH_CHECK_LARGE_DB_BYTES = 5 * 1024**3
-DATABASE_HEALTH_CHECK_LARGE_PERIOD_SEC = 24 * 60 * 60
 # ``logs`` is mounted to the host by docker-compose (and is also a sensible
 # project-relative location for local runs).  The previous ``trade/logs``
 # default resolved to ``/app/trade/logs`` in the container, which is not the
@@ -606,8 +602,7 @@ def recover_after_worker_error(exc: BaseException) -> bool:
 
 
 def start_database_health_check_task() -> None:
-    """Run one database integrity check per cycle without overlapping scans."""
-    global DATABASE_HEALTH_CHECK_CURSOR
+    """Check every database every ten minutes without overlapping scans."""
     while True:
         try:
             with _active_scoring_processes_lock:
@@ -616,20 +611,7 @@ def start_database_health_check_task() -> None:
                 print("SQLite integrity check skipped: scoring round is running", flush=True)
             elif DATABASE_HEALTH_CHECK_LOCK.acquire(blocking=False):
                 try:
-                    paths = tuple(_database_initializers())
-                    now = time.monotonic()
-                    path = None
-                    for _ in paths:
-                        candidate = paths[DATABASE_HEALTH_CHECK_CURSOR % len(paths)]
-                        DATABASE_HEALTH_CHECK_CURSOR += 1
-                        size = Path(candidate).stat().st_size if Path(candidate).exists() else 0
-                        period = DATABASE_HEALTH_CHECK_LARGE_PERIOD_SEC if size >= DATABASE_HEALTH_CHECK_LARGE_DB_BYTES else DATABASE_HEALTH_CHECK_INTERVAL_SEC * len(paths)
-                        if now - DATABASE_HEALTH_CHECK_LAST.get(candidate, 0) >= period:
-                            path = candidate
-                            break
-                    if path is not None:
-                        check_worker_databases(db_paths=(path,))
-                        DATABASE_HEALTH_CHECK_LAST[path] = now
+                    check_worker_databases(db_paths=tuple(_database_initializers()))
                 finally:
                     DATABASE_HEALTH_CHECK_LOCK.release()
             else:
