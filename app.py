@@ -75,7 +75,13 @@ _universe_lock = threading.Lock()
 _universe_refresh_interval_sec = 12 * 60 * 60
 _universe_refresh_failure_retry_sec = 5 * 60
 _universe_last_refresh_ts = 0.0
-DATABASE_HEALTH_CHECK_INTERVAL_SEC = 5 * 60
+DATABASE_HEALTH_CHECK_INTERVAL_SEC = 10 * 60
+SQLITE_CHECKPOINT_INTERVAL_SEC = 5 * 60
+DATABASE_HEALTH_CHECK_LOCK = threading.Lock()
+DATABASE_HEALTH_CHECK_CURSOR = 0
+DATABASE_HEALTH_CHECK_LAST: dict[str, float] = {}
+DATABASE_HEALTH_CHECK_LARGE_DB_BYTES = 5 * 1024**3
+DATABASE_HEALTH_CHECK_LARGE_PERIOD_SEC = 24 * 60 * 60
 # ``logs`` is mounted to the host by docker-compose (and is also a sensible
 # project-relative location for local runs).  The previous ``trade/logs``
 # default resolved to ``/app/trade/logs`` in the container, which is not the
@@ -441,7 +447,6 @@ def verify_database_schema(db_path: str, *, read_only: bool = False) -> None:
 def initialize_worker_databases() -> None:
     """Initialize and verify every database before any worker thread starts."""
     with db_config.sqlite_access_lock(db_config.DATA_DIR + "/.schema-init", exclusive=True):
-        check_worker_databases(source="startup_health_check")
         _initialize_databases()
 
 
@@ -470,12 +475,24 @@ def initialize_web_databases_once() -> None:
 
 
 def check_worker_databases(
-    *, source: str = "periodic_health_check", trigger_exception: BaseException | None = None
+    *, source: str = "periodic_health_check", trigger_exception: BaseException | None = None,
+    db_paths: tuple[str, ...] | None = None,
 ) -> dict[str, list[str]]:
     """Fence, drain, replace, and initialize each malformed database."""
     recovered: dict[str, list[str]] = {}
-    for db_path, initialize in _database_initializers().items():
+    initializers = _database_initializers()
+    selected_paths = db_paths or tuple(initializers)
+    for db_path in selected_paths:
+        initialize = initializers[db_path]
+        started = time.monotonic()
+        size_bytes = Path(db_path).stat().st_size if Path(db_path).exists() else 0
+        print(f"SQLite integrity check started db={db_path} size_bytes={size_bytes}", flush=True)
         ok, detail = quick_check_sqlite_database(db_path)
+        elapsed = time.monotonic() - started
+        print(
+            f"SQLite integrity check completed db={db_path} ok={ok} "
+            f"duration_seconds={elapsed:.3f} detail={detail[:200]}", flush=True,
+        )
         if ok:
             # Clear a stale fence left by a worker crash after a successful
             # rebuild, or a transient Web-side detection that now checks clean.
@@ -589,14 +606,47 @@ def recover_after_worker_error(exc: BaseException) -> bool:
 
 
 def start_database_health_check_task() -> None:
-    """Run quick_check and recover every configured database every five minutes."""
+    """Run one database integrity check per cycle without overlapping scans."""
+    global DATABASE_HEALTH_CHECK_CURSOR
     while True:
         try:
-            check_worker_databases()
-            collect_sqlite_checkpoint_status()
+            with _active_scoring_processes_lock:
+                scoring_running = any(process.is_alive() for process in _active_scoring_processes.values())
+            if scoring_running:
+                print("SQLite integrity check skipped: scoring round is running", flush=True)
+            elif DATABASE_HEALTH_CHECK_LOCK.acquire(blocking=False):
+                try:
+                    paths = tuple(_database_initializers())
+                    now = time.monotonic()
+                    path = None
+                    for _ in paths:
+                        candidate = paths[DATABASE_HEALTH_CHECK_CURSOR % len(paths)]
+                        DATABASE_HEALTH_CHECK_CURSOR += 1
+                        size = Path(candidate).stat().st_size if Path(candidate).exists() else 0
+                        period = DATABASE_HEALTH_CHECK_LARGE_PERIOD_SEC if size >= DATABASE_HEALTH_CHECK_LARGE_DB_BYTES else DATABASE_HEALTH_CHECK_INTERVAL_SEC * len(paths)
+                        if now - DATABASE_HEALTH_CHECK_LAST.get(candidate, 0) >= period:
+                            path = candidate
+                            break
+                    if path is not None:
+                        check_worker_databases(db_paths=(path,))
+                        DATABASE_HEALTH_CHECK_LAST[path] = now
+                finally:
+                    DATABASE_HEALTH_CHECK_LOCK.release()
+            else:
+                print("SQLite integrity check skipped: another scan is running", flush=True)
         except Exception as exc:
             print(f"⚠️ SQLite health check failed: {exc}")
         time.sleep(DATABASE_HEALTH_CHECK_INTERVAL_SEC)
+
+
+def start_sqlite_checkpoint_monitor_task() -> None:
+    """Keep WAL checkpoint telemetry at five-minute cadence independently."""
+    while True:
+        try:
+            collect_sqlite_checkpoint_status()
+        except Exception as exc:
+            print(f"⚠️ SQLite checkpoint monitor failed: {exc}")
+        time.sleep(SQLITE_CHECKPOINT_INTERVAL_SEC)
 
 
 def _checkpoint_file_state(path: str) -> dict[str, object]:
@@ -2119,6 +2169,10 @@ if __name__ == "__main__":
         target=start_database_health_check_task, daemon=True
     )
     database_health_thread.start()
+    sqlite_checkpoint_thread = threading.Thread(
+        target=start_sqlite_checkpoint_monitor_task, daemon=True
+    )
+    sqlite_checkpoint_thread.start()
 
     # 主线程跑 processor task
     start_processor_task(symbols)
