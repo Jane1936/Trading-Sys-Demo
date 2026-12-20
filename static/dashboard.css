@@ -104,6 +104,12 @@ body {
 }
 .content .panel:not(.alpha-panel) { display: none; }
 .content .panel.active { display: block; }
+.backtest-summary { display:flex; gap:12px; padding:18px 20px; flex-wrap:wrap; }
+.backtest-summary > div { min-width:140px; padding:14px 18px; border:1px solid var(--line); border-radius:10px; background:var(--sky-soft); display:flex; flex-direction:column; gap:6px; }
+.backtest-summary span { font-size:24px; font-weight:800; }
+.backtest-rounds { padding:0 20px 20px; }
+.backtest-round { margin-top:10px; border:1px solid var(--line); border-radius:10px; padding:12px; background:#fff; }
+.backtest-round summary { cursor:pointer; font-weight:700; }
 .score-rule-panel { display: none; }
 .score-rule-panel.active { display: block; }
 .score-refresh-row { padding: 0 20px 14px; display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
