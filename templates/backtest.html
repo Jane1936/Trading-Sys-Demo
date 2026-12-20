@@ -1,5 +1,9 @@
 {% extends "base.html" %}
 {% block title %}评分与开仓回测{% endblock %}
+{% block navigation %}
+  <a class="tab-btn" href="{{ url_for('index') }}">返回交易控制台</a>
+  <a class="tab-btn active" href="{{ url_for('backtest_page') }}">评分与开仓回测</a>
+{% endblock %}
 {% block content %}<section class="panel active"><div class="card"><h2>评分与开仓回测</h2><p>固定按15分钟轮次，最多回测最近10天，仅生成开仓信号。</p><label>开始时间 <input id="backtest-start" type="datetime-local"></label><label>结束时间 <input id="backtest-end" type="datetime-local"></label><button id="backtest-run" type="button">开始回测</button><div id="backtest-time" class="muted"></div><pre id="backtest-result"></pre></div></section>{% endblock %}
 {% block scripts %}<script>
 const backtestRun=document.getElementById('backtest-run');
