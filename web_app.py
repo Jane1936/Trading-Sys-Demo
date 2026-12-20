@@ -57,6 +57,7 @@ from scoring_system import (
 from scoring_rule_election import get_settings as get_rule_election_settings, set_settings as set_rule_election_settings
 from trading_experiment import ExperimentConfig, TradingExperiment
 import real_trading
+import backtest_system
 from market_filter_module import MarketFilterModule
 import allusdt_24h_ticker
 import alpha_observer
@@ -3031,6 +3032,21 @@ def scoring():
     initialize_config_database(CONFIG_DB_PATH, BASE_DB_PATH)
     return render_template("scoring.html", **load_scoring_context())
 
+
+@app.get("/backtest")
+def backtest_page():
+    return render_template("backtest.html")
+
+@app.post("/api/backtest/scoring")
+def backtest_scoring_api():
+    payload=request.get_json(silent=True) or {}
+    try:
+        weights={int(x["rule_id"]):int(x["weight"]) for x in payload.get("weights",[])}
+        result=backtest_system.run_backtest(int(payload["start_ts"]),int(payload["end_ts"]),weights)
+        result["rows"]=backtest_system.latest_results(result["run_id"])
+        return jsonify(result)
+    except (KeyError,TypeError,ValueError,sqlite3.Error) as exc:
+        return jsonify({"error":str(exc)}),400
 
 @app.get("/safety/abnormal-wicks")
 def abnormal_wicks():

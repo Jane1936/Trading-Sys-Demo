@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% block title %}评分与开仓回测{% endblock %}
+{% block content %}<section class="panel active"><div class="card"><h2>评分与开仓回测</h2><p>固定按15分钟轮次，最多回测最近10天，仅生成开仓信号。</p><label>开始时间 <input id="start" type="datetime-local"></label><label>结束时间 <input id="end" type="datetime-local"></label><button id="run">开始回测</button><pre id="result"></pre></div></section>{% endblock %}
+{% block scripts %}<script>
+document.getElementById('run').onclick=async()=>{let s=new Date(start.value).getTime(),e=new Date(end.value).getTime();let r=await fetch('/api/backtest/scoring',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({start_ts:s,end_ts:e,weights:[]})});result.textContent=JSON.stringify(await r.json(),null,2)};
+</script>{% endblock %}
