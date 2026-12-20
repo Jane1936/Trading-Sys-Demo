@@ -20,6 +20,7 @@
       <a class="tab-btn {{ 'active' if active_tab == 'tab-simulation' else '' }}" href="{{ url_for('simulation') }}">模拟盘数据</a>
       <a class="tab-btn {{ 'active' if active_tab == 'tab-live' else '' }}" href="{{ url_for('live') }}">实盘数据</a>
       <a class="tab-btn" href="{{ url_for('settings') }}">系统配置</a>
+      <a class="tab-btn" href="{{ url_for('backtest_page') }}">回测系统</a>
       {% endblock %}
     </aside>
     <main class="content container">
