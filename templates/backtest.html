@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block title %}评分与开仓回测{% endblock %}
-{% block content %}<section class="panel active"><div class="card"><h2>评分与开仓回测</h2><p>固定按15分钟轮次，最多回测最近10天，仅生成开仓信号。</p><label>开始时间 <input id="start" type="datetime-local"></label><label>结束时间 <input id="end" type="datetime-local"></label><button id="run">开始回测</button><pre id="result"></pre></div></section>{% endblock %}
+{% block content %}<section class="panel active"><div class="card"><h2>评分与开仓回测</h2><p>固定按15分钟轮次，最多回测最近10天，仅生成开仓信号。</p><label>开始时间 <input id="backtest-start" type="datetime-local"></label><label>结束时间 <input id="backtest-end" type="datetime-local"></label><button id="backtest-run" type="button">开始回测</button><pre id="backtest-result"></pre></div></section>{% endblock %}
 {% block scripts %}<script>
-document.getElementById('run').onclick=async()=>{let s=new Date(start.value).getTime(),e=new Date(end.value).getTime();let r=await fetch('/api/backtest/scoring',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({start_ts:s,end_ts:e,weights:[]})});result.textContent=JSON.stringify(await r.json(),null,2)};
+const backtestRun=document.getElementById('backtest-run');
+backtestRun.addEventListener('click',async()=>{const output=document.getElementById('backtest-result');const startValue=document.getElementById('backtest-start').value;const endValue=document.getElementById('backtest-end').value;if(!startValue||!endValue){output.textContent='请先填写开始时间和结束时间';return;}output.textContent='回测执行中...';try{const response=await fetch('/api/backtest/scoring',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({start_ts:new Date(startValue).getTime(),end_ts:new Date(endValue).getTime(),weights:[]})});const data=await response.json();if(!response.ok)throw new Error(data.error||'回测失败');output.textContent=JSON.stringify(data,null,2);}catch(error){output.textContent=`回测失败：${error.message}`;}});
 </script>{% endblock %}
