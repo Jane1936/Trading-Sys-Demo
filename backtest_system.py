@@ -72,7 +72,7 @@ def run_entry_backtest(run_id:int)->list[dict]:
         rows=db.execute('SELECT decision_round_ts,symbol,weighted_total_score FROM backtest_signals WHERE run_id=?',(run_id,)).fetchall(); result=[]
         for ts,symbol,score in rows:
             abnormal=src.execute('SELECT 1 FROM abnormal_wick_events WHERE decision_round_ts=? AND symbol=?',(ts,symbol)).fetchone() is not None
-            cooldown=src.execute('SELECT 1 FROM cooldown_symbols WHERE decision_round_ts=? AND symbol=?',(ts,symbol)).fetchone() is not None
+            cooldown=src.execute('SELECT 1 FROM current_round_cooldown_symbols WHERE decision_round_ts=? AND symbol=?',(ts,symbol)).fetchone() is not None
             ok=score>=threshold and not abnormal and not cooldown
             result.append({'decision_round_ts':ts,'symbol':symbol,'weighted_total_score':score,'is_openable':ok,'rejection_reason':'' if ok else 'score_below_threshold' if score<threshold else 'abnormal_wick' if abnormal else 'cooldown'})
         db.execute('CREATE TABLE IF NOT EXISTS backtest_entry_signals(run_id,decision_round_ts,symbol,weighted_total_score,is_openable,rejection_reason,PRIMARY KEY(run_id,decision_round_ts,symbol))')
