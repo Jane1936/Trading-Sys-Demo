@@ -14,7 +14,8 @@ def rules(tmp_path, monkeypatch):
 
 
 def test_round_trip_and_render(rules):
-    assert len(rules) == 18 and all(r["weight"] == 1 for r in rules)
+    assert len(rules) == 18
+    assert bt.validate_weights(rules) == bt.load_rule_score_weights()
     rules[0]["weight"] = 100
     bt.configured_rules(rules)
     assert bt.configured_rules() == rules
@@ -42,9 +43,31 @@ def test_preview_is_isolated(rules):
         db.execute(f"CREATE TABLE symbol_total_scores(symbol,decision_round_ts,total_score,{cols})")
         db.execute("INSERT INTO symbol_total_scores VALUES('BTC',900000,4,4" + ",0"*17 + ")")
     weights = bt.validate_weights(rules)
-    for multiplier in (0, 3):
-        weights[1] = multiplier
+    for points in (0, 3):
+        weights[1] = points
         result = bt.run_backtest(1, 900000, weights)
-        assert result["signals"] == int(multiplier > 0)
-        assert bt.latest_results(result["run_id"])[0]["weighted_total_score"] == 4 * multiplier
+        assert result["signals"] == int(points > 0)
+        assert bt.latest_results(result["run_id"])[0]["weighted_total_score"] == points
     assert bt.configured_rules() == rules
+
+
+def test_old_multipliers_are_not_scores(rules):
+    with sqlite3.connect(bt.BACKTEST_DB_PATH) as db:
+        db.execute("CREATE TABLE backtest_weights(rule_id INTEGER PRIMARY KEY, weight INTEGER)")
+        db.execute("INSERT INTO backtest_weights VALUES(1, 99)")
+    assert bt.configured_rules() == rules
+    bt.configured_rules([dict(r, weight=7) for r in rules])
+    with sqlite3.connect(bt.BACKTEST_DB_PATH) as db:
+        assert db.execute("SELECT weight FROM backtest_weights").fetchone() == (99,)
+
+
+def test_nonzero_hits_sum_once(rules):
+    with sqlite3.connect(bt.db_config.SCORING_DB_PATH) as db:
+        cols = ",".join(f"rule{i}_score" for i in range(1, 19))
+        db.execute(f"CREATE TABLE symbol_total_scores(symbol,decision_round_ts,total_score,{cols})")
+        db.execute("INSERT INTO symbol_total_scores VALUES('ETH',900000,7,9" + ",0"*16 + ",-2)")
+    weights = bt.validate_weights(rules)
+    weights[1], weights[18] = 6, 20
+    result = bt.run_backtest(1, 900000, weights)
+    row = bt.latest_results(result["run_id"])[0]
+    assert (row["raw_total_score"], row["weighted_total_score"]) == (7, 26)

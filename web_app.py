@@ -3042,7 +3042,7 @@ def backtest_page():
 def save_backtest_weights():
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict) or not isinstance(payload.get("weights"), list):
-        return jsonify(error="请提交完整的评分权重"), 400
+        return jsonify(error="请提交完整的回测分值"), 400
     try:
         return jsonify(rules=backtest_system.configured_rules(payload["weights"]))
     except ValueError as exc:
