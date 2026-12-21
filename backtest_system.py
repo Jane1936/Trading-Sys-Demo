@@ -1,23 +1,63 @@
 from __future__ import annotations
-import json, sqlite3, time
+import json
+import sqlite3
+import time
+from contextlib import closing
+from scoring_system import RULE_SCORE_NAMES, RULE_SCORE_WEIGHT_MAX
 from pathlib import Path
 import db_config
 BACKTEST_DB_PATH=f"{db_config.DATA_DIR}/backtest.db"
-def run_backtest(start_ts:int,end_ts:int,weights:dict[int,int])->dict:
-    if end_ts<=start_ts or end_ts-start_ts>10*86400000: raise ValueError('回测时间范围必须在1到10天内')
-    if end_ts>int(time.time()*1000): raise ValueError('回测结束时间不能晚于当前时间')
-    Path(db_config.DATA_DIR).mkdir(parents=True,exist_ok=True)
-    with sqlite3.connect(BACKTEST_DB_PATH) as out, sqlite3.connect(db_config.SCORING_DB_PATH) as src:
+
+
+def validate_weights(items):
+    if not isinstance(items, list) or len(items) != len(RULE_SCORE_NAMES):
+        raise ValueError("请完整填写 18 条规则")
+    weights = {}
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("规则格式错误")
+        key, weight = item.get("rule_id"), item.get("weight")
+        if type(key) is not int or key not in RULE_SCORE_NAMES or key in weights:
+            raise ValueError("规则编号无效或重复")
+        if type(weight) is not int or not 0 <= weight <= RULE_SCORE_WEIGHT_MAX:
+            raise ValueError("权重必须为 0–100 的整数")
+        weights[key] = weight
+    return weights
+
+
+def configured_rules(items=None):
+    Path(BACKTEST_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS backtest_weights (
+            rule_id INTEGER PRIMARY KEY, weight INTEGER NOT NULL CHECK(weight BETWEEN 0 AND 100))""")
+        if items is not None:
+            weights = validate_weights(items)
+            db.executemany("INSERT OR REPLACE INTO backtest_weights VALUES (?, ?)", weights.items())
+        saved = dict(db.execute("SELECT rule_id, weight FROM backtest_weights"))
+    return [dict(rule_id=i, name=name, weight=saved.get(i, 1))
+            for i, name in RULE_SCORE_NAMES.items()]
+
+
+def run_backtest(start_ts: int, end_ts: int, weights: dict[int, int]) -> dict:
+    if end_ts <= start_ts or end_ts - start_ts > 10 * 86400000:
+        raise ValueError("回测区间必须大于零且不超过 10 天")
+    if end_ts > int(time.time() * 1000):
+        raise ValueError("回测结束时间不能晚于当前时间")
+    source = Path(db_config.SCORING_DB_PATH).resolve().as_uri() + "?mode=ro"
+    Path(BACKTEST_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(BACKTEST_DB_PATH)) as out, out, closing(sqlite3.connect(source, uri=True)) as src:
         out.execute('CREATE TABLE IF NOT EXISTS backtest_runs (id INTEGER PRIMARY KEY, started_at INTEGER, start_ts INTEGER, end_ts INTEGER, weights_json TEXT NOT NULL)')
         out.execute('CREATE TABLE IF NOT EXISTS backtest_signals (run_id INTEGER, decision_round_ts INTEGER, symbol TEXT, raw_total_score INTEGER, weighted_total_score REAL, is_open_signal INTEGER, PRIMARY KEY(run_id,decision_round_ts,symbol))')
         run_id=out.execute('INSERT INTO backtest_runs VALUES(NULL,?,?,?,?)',(int(time.time()*1000),start_ts,end_ts,json.dumps(weights,sort_keys=True))).lastrowid
         cols=', '.join(f'rule{i}_score' for i in range(1,19))
-        rows=src.execute(f'SELECT symbol,decision_round_ts,total_score,{cols} FROM symbol_total_scores WHERE decision_round_ts BETWEEN ? AND ? ORDER BY decision_round_ts,total_score DESC,symbol',(start_ts,end_ts)).fetchall()
+        signals = 0
+        rows=src.execute(f'SELECT symbol,decision_round_ts,total_score,{cols} FROM symbol_total_scores WHERE decision_round_ts BETWEEN ? AND ? ORDER BY decision_round_ts,total_score DESC,symbol',(start_ts,end_ts))
         for row in rows:
-            score=sum(row[3+i]*int(weights.get(i+1,1)) for i in range(18))
+            score = sum(row[3+i] * weights[i+1] for i in range(18))
+            signals += int(score > 0)
             out.execute('INSERT INTO backtest_signals VALUES(?,?,?,?,?,?)',(run_id,row[1],row[0],row[2],score,int(score>0)))
-    return {'run_id':run_id,'signals':len(rows),'start_ts':start_ts,'end_ts':end_ts}
+    return {'run_id':run_id,'signals':signals,'start_ts':start_ts,'end_ts':end_ts}
 def latest_results(run_id:int)->list[dict]:
-    with sqlite3.connect(BACKTEST_DB_PATH) as conn:
+    with closing(sqlite3.connect(BACKTEST_DB_PATH)) as conn:
         conn.row_factory=sqlite3.Row
         return [dict(r) for r in conn.execute('SELECT * FROM backtest_signals WHERE run_id=? ORDER BY decision_round_ts,weighted_total_score DESC',(run_id,))]

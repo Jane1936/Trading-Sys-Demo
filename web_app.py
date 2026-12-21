@@ -3035,13 +3035,31 @@ def scoring():
 
 @app.get("/backtest")
 def backtest_page():
-    return render_template("backtest.html")
+    return render_template("backtest.html", rules=backtest_system.configured_rules())
+
+
+@app.put("/api/backtest/weights")
+def save_backtest_weights():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("weights"), list):
+        return jsonify(error="请提交完整的评分权重"), 400
+    try:
+        return jsonify(rules=backtest_system.configured_rules(payload["weights"]))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except sqlite3.Error:
+        return jsonify(error="回测配置保存失败，请稍后重试"), 503
+
+
 
 @app.post("/api/backtest/scoring")
 def backtest_scoring_api():
     payload=request.get_json(silent=True) or {}
     try:
-        weights={int(x["rule_id"]):int(x["weight"]) for x in payload.get("weights",[])}
+        items = payload.get("weights") if isinstance(payload, dict) else None
+        if items is None or items == []:
+            items = backtest_system.configured_rules()
+        weights = backtest_system.validate_weights(items)
         result=backtest_system.run_backtest(int(payload["start_ts"]),int(payload["end_ts"]),weights)
         result["rows"]=backtest_system.latest_results(result["run_id"])
         return jsonify(result)
