@@ -6,6 +6,7 @@ from contextlib import closing
 from scoring_system import RULE_SCORE_NAMES, RULE_SCORE_WEIGHT_MAX, load_rule_score_weights
 from pathlib import Path
 import db_config
+from openable_symbol_settings import get_settings as get_openable_settings
 BACKTEST_DB_PATH=f"{db_config.DATA_DIR}/backtest.db"
 
 
@@ -64,3 +65,16 @@ def latest_results(run_id:int)->list[dict]:
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as conn:
         conn.row_factory=sqlite3.Row
         return [dict(r) for r in conn.execute('SELECT * FROM backtest_signals WHERE run_id=? ORDER BY decision_round_ts,weighted_total_score DESC',(run_id,))]
+
+def run_entry_backtest(run_id:int)->list[dict]:
+    threshold=min(int(b['lower']) for b in get_openable_settings()['bands'])
+    with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db, closing(sqlite3.connect(Path(db_config.SCORING_DB_PATH).resolve().as_uri()+'?mode=ro',uri=True)) as src:
+        rows=db.execute('SELECT decision_round_ts,symbol,weighted_total_score FROM backtest_signals WHERE run_id=?',(run_id,)).fetchall(); result=[]
+        for ts,symbol,score in rows:
+            abnormal=src.execute('SELECT 1 FROM abnormal_wick_events WHERE decision_round_ts=? AND symbol=?',(ts,symbol)).fetchone() is not None
+            cooldown=src.execute('SELECT 1 FROM current_round_cooldown_symbols WHERE decision_round_ts=? AND symbol=?',(ts,symbol)).fetchone() is not None
+            ok=score>=threshold and not abnormal and not cooldown
+            result.append({'decision_round_ts':ts,'symbol':symbol,'weighted_total_score':score,'is_openable':ok,'rejection_reason':'' if ok else 'score_below_threshold' if score<threshold else 'abnormal_wick' if abnormal else 'cooldown'})
+        db.execute('CREATE TABLE IF NOT EXISTS backtest_entry_signals(run_id,decision_round_ts,symbol,weighted_total_score,is_openable,rejection_reason,PRIMARY KEY(run_id,decision_round_ts,symbol))')
+        db.executemany('INSERT OR REPLACE INTO backtest_entry_signals VALUES(?,?,?,?,?,?)',[(run_id,r['decision_round_ts'],r['symbol'],r['weighted_total_score'],int(r['is_openable']),r['rejection_reason']) for r in result]); db.commit()
+    return result
