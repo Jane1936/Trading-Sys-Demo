@@ -3067,6 +3067,10 @@ def backtest_scoring_api():
     except (KeyError,TypeError,ValueError,sqlite3.Error) as exc:
         return jsonify({"error":str(exc)}),400
 
+@app.get("/api/backtest/latest")
+def latest_backtest_api():
+    return jsonify(backtest_system.latest_run() or {})
+
 @app.get("/safety/abnormal-wicks")
 def abnormal_wicks():
     """Keep dashboard bookmarks working while serving scoring from its own page."""
