@@ -50,6 +50,8 @@ def run_backtest(start_ts: int, end_ts: int, weights: dict[int, int]) -> dict:
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as out, out, closing(sqlite3.connect(source, uri=True)) as src:
         out.execute('CREATE TABLE IF NOT EXISTS backtest_runs (id INTEGER PRIMARY KEY, started_at INTEGER, start_ts INTEGER, end_ts INTEGER, weights_json TEXT NOT NULL)')
         out.execute('CREATE TABLE IF NOT EXISTS backtest_signals (run_id INTEGER, decision_round_ts INTEGER, symbol TEXT, raw_total_score INTEGER, weighted_total_score REAL, is_open_signal INTEGER, PRIMARY KEY(run_id,decision_round_ts,symbol))')
+        out.execute('CREATE TABLE IF NOT EXISTS backtest_entry_signals (run_id INTEGER,decision_round_ts INTEGER,symbol TEXT,weighted_total_score REAL,is_openable INTEGER,rejection_reason TEXT,PRIMARY KEY(run_id,decision_round_ts,symbol))')
+        out.execute('DELETE FROM backtest_entry_signals'); out.execute('DELETE FROM backtest_signals'); out.execute('DELETE FROM backtest_runs')
         run_id=out.execute('INSERT INTO backtest_runs VALUES(NULL,?,?,?,?)',(int(time.time()*1000),start_ts,end_ts,json.dumps({"mode": "nonzero_hit_v1", "scores": weights}, sort_keys=True))).lastrowid
         cols=', '.join(f'rule{i}_score' for i in range(1,19))
         signals = 0
@@ -65,6 +67,16 @@ def latest_results(run_id:int)->list[dict]:
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as conn:
         conn.row_factory=sqlite3.Row
         return [dict(r) for r in conn.execute('SELECT * FROM backtest_signals WHERE run_id=? ORDER BY decision_round_ts,weighted_total_score DESC',(run_id,))]
+
+def latest_run() -> dict | None:
+    with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db:
+        db.row_factory = sqlite3.Row
+        run = db.execute('SELECT * FROM backtest_runs ORDER BY id DESC LIMIT 1').fetchone()
+        if run is None: return None
+        result = dict(run); result['rows'] = latest_results(result['id'])
+        result['entry_rows'] = [dict(r) for r in db.execute('SELECT * FROM backtest_entry_signals WHERE run_id=? ORDER BY decision_round_ts,weighted_total_score DESC',(result['id'],))]
+        result['run_id'] = result.pop('id')
+        return result
 
 def run_entry_backtest(run_id:int)->list[dict]:
     threshold=min(int(b['lower']) for b in get_openable_settings()['bands'])
