@@ -3,7 +3,7 @@ import json
 import sqlite3
 import time
 from contextlib import closing
-from scoring_system import RULE_SCORE_NAMES, RULE_SCORE_WEIGHT_MAX
+from scoring_system import RULE_SCORE_NAMES, RULE_SCORE_WEIGHT_MAX, load_rule_score_weights
 from pathlib import Path
 import db_config
 BACKTEST_DB_PATH=f"{db_config.DATA_DIR}/backtest.db"
@@ -20,7 +20,7 @@ def validate_weights(items):
         if type(key) is not int or key not in RULE_SCORE_NAMES or key in weights:
             raise ValueError("规则编号无效或重复")
         if type(weight) is not int or not 0 <= weight <= RULE_SCORE_WEIGHT_MAX:
-            raise ValueError("权重必须为 0–100 的整数")
+            raise ValueError("命中分值必须为 0–100 的整数")
         weights[key] = weight
     return weights
 
@@ -28,13 +28,14 @@ def validate_weights(items):
 def configured_rules(items=None):
     Path(BACKTEST_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db, db:
-        db.execute("""CREATE TABLE IF NOT EXISTS backtest_weights (
+        db.execute("""CREATE TABLE IF NOT EXISTS backtest_hit_scores (
             rule_id INTEGER PRIMARY KEY, weight INTEGER NOT NULL CHECK(weight BETWEEN 0 AND 100))""")
         if items is not None:
             weights = validate_weights(items)
-            db.executemany("INSERT OR REPLACE INTO backtest_weights VALUES (?, ?)", weights.items())
-        saved = dict(db.execute("SELECT rule_id, weight FROM backtest_weights"))
-    return [dict(rule_id=i, name=name, weight=saved.get(i, 1))
+            db.executemany("INSERT OR REPLACE INTO backtest_hit_scores VALUES (?, ?)", weights.items())
+        saved = dict(db.execute("SELECT rule_id, weight FROM backtest_hit_scores"))
+    defaults = load_rule_score_weights()
+    return [dict(rule_id=i, name=name, default_score=defaults[i], weight=saved.get(i, defaults[i]))
             for i, name in RULE_SCORE_NAMES.items()]
 
 
@@ -48,12 +49,14 @@ def run_backtest(start_ts: int, end_ts: int, weights: dict[int, int]) -> dict:
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as out, out, closing(sqlite3.connect(source, uri=True)) as src:
         out.execute('CREATE TABLE IF NOT EXISTS backtest_runs (id INTEGER PRIMARY KEY, started_at INTEGER, start_ts INTEGER, end_ts INTEGER, weights_json TEXT NOT NULL)')
         out.execute('CREATE TABLE IF NOT EXISTS backtest_signals (run_id INTEGER, decision_round_ts INTEGER, symbol TEXT, raw_total_score INTEGER, weighted_total_score REAL, is_open_signal INTEGER, PRIMARY KEY(run_id,decision_round_ts,symbol))')
-        run_id=out.execute('INSERT INTO backtest_runs VALUES(NULL,?,?,?,?)',(int(time.time()*1000),start_ts,end_ts,json.dumps(weights,sort_keys=True))).lastrowid
+        run_id=out.execute('INSERT INTO backtest_runs VALUES(NULL,?,?,?,?)',(int(time.time()*1000),start_ts,end_ts,json.dumps({"mode": "nonzero_hit_v1", "scores": weights}, sort_keys=True))).lastrowid
         cols=', '.join(f'rule{i}_score' for i in range(1,19))
         signals = 0
         rows=src.execute(f'SELECT symbol,decision_round_ts,total_score,{cols} FROM symbol_total_scores WHERE decision_round_ts BETWEEN ? AND ? ORDER BY decision_round_ts,total_score DESC,symbol',(start_ts,end_ts))
         for row in rows:
-            score = sum(row[3+i] * weights[i+1] for i in range(18))
+            # Historical zero cannot distinguish a miss from a zero-point hit.
+            score = sum(weights[i] for i, value in enumerate(row[3:], 1)
+                        if value is not None and value != 0)
             signals += int(score > 0)
             out.execute('INSERT INTO backtest_signals VALUES(?,?,?,?,?,?)',(run_id,row[1],row[0],row[2],score,int(score>0)))
     return {'run_id':run_id,'signals':signals,'start_ts':start_ts,'end_ts':end_ts}

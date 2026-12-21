@@ -6,20 +6,20 @@
 {% endblock %}
 {% block content %}
 <details class="card" id="backtest-config">
-  <summary class="header" style="cursor:pointer;font-weight:700">回测系统配置 · 评分系统权重</summary>
-  <p class="tip">历史规则分 × 回测倍率。1 保留原分，0 不计分。修改后可直接试算，保存后下次打开沿用。仅影响回测。</p>
+  <summary class="header" style="cursor:pointer;font-weight:700">回测系统配置 · 评分规则命中分值</summary>
+  <p class="tip">每条规则可填 0–100 分。历史得分非零时计入所填分值，历史得分为 0 时不计分（包括当时配置为 0 分的命中）。修改后可直接试算，保存后下次打开沿用。仅影响回测。</p>
   <form id="bt-weights">
     <div class="score-weight-grid">
     {% for rule in rules %}
       <label class="score-weight-item">
-        <span class="score-weight-label">规则 {{ rule.rule_id }} · {{ rule.name }}<small>默认 1 倍</small></span>
+        <span class="score-weight-label">规则 {{ rule.rule_id }} · {{ rule.name }}<small>文件默认值 {{ rule.default_score }} 分</small></span>
         <input class="score-weight-input" type="number" required min="0" max="100" step="1"
-               data-rule="{{ rule.rule_id }}" value="{{ rule.weight }}">
+               data-default="{{ rule.default_score }}" data-rule="{{ rule.rule_id }}" value="{{ rule.weight }}">
       </label>
     {% endfor %}
     </div>
     <div class="score-weight-actions" style="flex-wrap:wrap">
-      <button type="submit" class="btn btn-success">保存全部权重</button>
+      <button type="submit" class="btn btn-success">保存全部分值</button>
       <button type="button" class="btn" id="bt-reset">恢复默认值</button>
       <span role="status" id="bt-message"></span>
     </div>
@@ -35,7 +35,7 @@ const weights = () => inputs.map(input => ({
 }));
 form.oninput = () => { message.textContent = '尚未保存'; };
 document.getElementById('bt-reset').onclick = () => {
-  inputs.forEach(input => input.value = 1);
+  inputs.forEach(input => input.value = input.dataset.default);
   form.oninput();
 };
 form.onsubmit = async event => {
@@ -49,7 +49,7 @@ form.onsubmit = async event => {
       method: 'PUT', headers: {'Content-Type':'application/json'}, body
     });
     if (!response.ok) throw new Error((await response.json()).error);
-    message.textContent = body === JSON.stringify({weights: weights()}) ? '已保存全部回测权重' : '最新修改尚未保存';
+    message.textContent = body === JSON.stringify({weights: weights()}) ? '已保存全部回测分值' : '最新修改尚未保存';
   } catch (error) {
     message.textContent = '保存失败：' + error.message;
   } finally {
@@ -63,5 +63,5 @@ if (!form.checkValidity()) {
   form.reportValidity();
   return;
 }
-const output=document.getElementById('backtest-result'),summary=document.getElementById('backtest-summary'),rounds=document.getElementById('backtest-rounds');const startValue=document.getElementById('backtest-start').value,endValue=document.getElementById('backtest-end').value;if(!startValue||!endValue){summary.textContent='请先填写开始时间和结束时间';return;}summary.textContent='回测执行中...';try{const response=await fetch('/api/backtest/scoring',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({start_ts:new Date(startValue).getTime(),end_ts:new Date(endValue).getTime(),weights:weights()})});const data=await response.json();if(!response.ok)throw new Error(data.error||'回测失败');const rows=data.rows||[],groups={};rows.forEach(row=>(groups[row.decision_round_ts]??=[]).push(row));document.getElementById('backtest-time').textContent='回测时间：'+new Date(data.start_ts).toLocaleString()+' 至 '+new Date(data.end_ts).toLocaleString();summary.innerHTML=`<div><strong>总信号数</strong><span>${data.signals}</span></div><div><strong>有信号轮次</strong><span>${Object.values(groups).filter(items=>items.some(x=>x.is_open_signal)).length}</span></div>`;rounds.innerHTML=Object.entries(groups).map(([ts,items])=>`<details class="backtest-round"><summary>${new Date(Number(ts)).toLocaleString()}　信号 ${items.filter(x=>x.is_open_signal).length}　最高加权分 ${Math.max(...items.map(x=>x.weighted_total_score))}</summary><table><thead><tr><th>Symbol</th><th>原始总分</th><th>加权总分</th><th>开仓信号</th></tr></thead><tbody>${items.map(x=>`<tr><td>${x.symbol}</td><td>${x.raw_total_score}</td><td>${x.weighted_total_score}</td><td>${x.is_open_signal?'是':'否'}</td></tr>`).join('')}</tbody></table></details>`).join('');output.textContent='';}catch(error){summary.textContent=`回测失败：${error.message}`;}});
+const output=document.getElementById('backtest-result'),summary=document.getElementById('backtest-summary'),rounds=document.getElementById('backtest-rounds');const startValue=document.getElementById('backtest-start').value,endValue=document.getElementById('backtest-end').value;if(!startValue||!endValue){summary.textContent='请先填写开始时间和结束时间';return;}summary.textContent='回测执行中...';try{const response=await fetch('/api/backtest/scoring',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({start_ts:new Date(startValue).getTime(),end_ts:new Date(endValue).getTime(),weights:weights()})});const data=await response.json();if(!response.ok)throw new Error(data.error||'回测失败');const rows=data.rows||[],groups={};rows.forEach(row=>(groups[row.decision_round_ts]??=[]).push(row));document.getElementById('backtest-time').textContent='回测时间：'+new Date(data.start_ts).toLocaleString()+' 至 '+new Date(data.end_ts).toLocaleString();summary.innerHTML=`<div><strong>总信号数</strong><span>${data.signals}</span></div><div><strong>有信号轮次</strong><span>${Object.values(groups).filter(items=>items.some(x=>x.is_open_signal)).length}</span></div>`;rounds.innerHTML=Object.entries(groups).map(([ts,items])=>`<details class="backtest-round"><summary>${new Date(Number(ts)).toLocaleString()}　信号 ${items.filter(x=>x.is_open_signal).length}　最高回测分 ${Math.max(...items.map(x=>x.weighted_total_score))}</summary><table><thead><tr><th>Symbol</th><th>原始总分</th><th>回测总分</th><th>开仓信号</th></tr></thead><tbody>${items.map(x=>`<tr><td>${x.symbol}</td><td>${x.raw_total_score}</td><td>${x.weighted_total_score}</td><td>${x.is_open_signal?'是':'否'}</td></tr>`).join('')}</tbody></table></details>`).join('');output.textContent='';}catch(error){summary.textContent=`回测失败：${error.message}`;}});
 </script>{% endblock %}
