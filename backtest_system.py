@@ -75,7 +75,7 @@ def run_backtest(start_ts: int, end_ts: int, weights: dict[int, int]) -> dict:
             score = sum(weights[i] for i, value in enumerate(row[3:], 1)
                         if value is not None and value != 0)
             signals += int(score > 0)
-            out.execute('INSERT INTO backtest_signals VALUES(?,?,?,?,?,?)',(run_id,row[1],row[0],row[2],score,int(score>0)))
+            out.execute('INSERT INTO backtest_signals (run_id,decision_round_ts,symbol,raw_total_score,weighted_total_score,is_open_signal) VALUES(?,?,?,?,?,?)',(run_id,row[1],row[0],row[2],score,int(score>0)))
     return {'run_id':run_id,'signals':signals,'start_ts':start_ts,'end_ts':end_ts}
 def latest_results(run_id:int)->list[dict]:
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as conn:
