@@ -3082,6 +3082,17 @@ def save_backtest_dynamic_threshold():
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
 
+@app.get("/api/backtest/election")
+def backtest_election():
+    return jsonify(backtest_system.election_settings())
+
+@app.put("/api/backtest/election")
+def save_backtest_election():
+    try:
+        return jsonify(backtest_system.election_settings(request.get_json(silent=True) or {}))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
 @app.get("/api/backtest/latest")
 def latest_backtest_api():
     return jsonify(backtest_system.latest_run() or {})
