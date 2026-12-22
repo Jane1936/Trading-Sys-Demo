@@ -184,21 +184,48 @@ def run_entry_backtest(run_id:int)->list[dict]:
         election = json.loads(run[0]) if run and run[0] else get_rule_election_settings(db_config.CONFIG_DB_PATH)
         rows=db.execute('SELECT decision_round_ts,symbol,weighted_total_score FROM backtest_signals WHERE run_id=?',(run_id,)).fetchall(); result=[]
         dynamic_rounds = _calculate_dynamic_rounds(db, run_id, rows, settings)
-        market_rows={}
-        for ts, *_ in rows:
-            market_rows[ts]=market.execute('SELECT allow_new_positions,reason,allusdt_24h_delta FROM market_filter_rounds WHERE decision_round_ts=?',(ts,)).fetchone()
+        timestamps = sorted({int(row[0]) for row in rows})
+        symbols = sorted({str(row[1]) for row in rows})
+        market_rows = {}
+        if timestamps:
+            placeholders = ",".join("?" for _ in timestamps)
+            market_rows = {int(row[0]): row for row in market.execute(
+                f"SELECT decision_round_ts,allow_new_positions,reason,allusdt_24h_delta FROM market_filter_rounds WHERE decision_round_ts IN ({placeholders})",
+                timestamps).fetchall()}
+        score_rows = {}
+        if timestamps and symbols:
+            ts_placeholders = ",".join("?" for _ in timestamps)
+            symbol_placeholders = ",".join("?" for _ in symbols)
+            score_columns = ",".join(f"rule{i}_score" for i in range(1, 19))
+            score_rows = {(int(row[0]), str(row[1])): row[2:] for row in src.execute(
+                f"SELECT decision_round_ts,symbol,{score_columns} FROM symbol_total_scores "
+                f"WHERE decision_round_ts IN ({ts_placeholders}) AND symbol IN ({symbol_placeholders})",
+                [*timestamps, *symbols]).fetchall()}
+        abnormal_keys = set()
+        cooldown_keys = set()
+        if timestamps and symbols:
+            placeholders_ts = ",".join("?" for _ in timestamps)
+            placeholders_symbol = ",".join("?" for _ in symbols)
+            params = [*timestamps, *symbols]
+            abnormal_keys = {(int(row[0]), str(row[1])) for row in src.execute(
+                f"SELECT decision_round_ts,symbol FROM abnormal_wick_events WHERE decision_round_ts IN ({placeholders_ts}) AND symbol IN ({placeholders_symbol})",
+                params).fetchall()}
+            cooldown_keys = {(int(row[0]), str(row[1])) for row in src.execute(
+                f"SELECT decision_round_ts,symbol FROM current_round_cooldown_symbols WHERE decision_round_ts IN ({placeholders_ts}) AND symbol IN ({placeholders_symbol})",
+                params).fetchall()}
         for ts,symbol,score in rows:
-            score_row = src.execute('SELECT ' + ','.join(f'rule{i}_score' for i in range(1,19)) + ' FROM symbol_total_scores WHERE decision_round_ts=? AND symbol=?',(ts,symbol)).fetchone()
-            rule_scores = {i: score_row[i-1] for i in range(1,19)} if score_row else {}
+            score_values = score_rows.get((int(ts), str(symbol)))
+            rule_scores = {i: score_values[i-1] for i in range(1,19)} if score_values else {}
             election_result = _evaluate_election(election, rule_scores)
             dynamic_result = dynamic_rounds[ts]
-            abnormal=src.execute('SELECT 1 FROM abnormal_wick_events WHERE decision_round_ts=? AND symbol=?',(ts,symbol)).fetchone() is not None
-            cooldown=src.execute('SELECT 1 FROM current_round_cooldown_symbols WHERE decision_round_ts=? AND symbol=?',(ts,symbol)).fetchone() is not None
-            market_ok=market_rows[ts] is not None and bool(market_rows[ts][0])
+            abnormal=(int(ts), str(symbol)) in abnormal_keys
+            cooldown=(int(ts), str(symbol)) in cooldown_keys
+            market_row = market_rows.get(int(ts))
+            market_ok=market_row is not None and bool(market_row[1])
             threshold_ok = dynamic_result['min_open_total_score'] is None or score >= dynamic_result['min_open_total_score']
             ok=dynamic_result['allow_new_positions'] and threshold_ok and election_result['qualified'] and market_ok and not abnormal and not cooldown
             reason = '' if ok else 'dynamic_threshold_no_new_positions' if not dynamic_result['allow_new_positions'] else 'scoring_rule_election_not_satisfied' if not election_result['qualified'] else 'market_filter_missing_or_blocked' if not market_ok else 'score_below_threshold' if not threshold_ok else 'abnormal_wick' if abnormal else 'cooldown'
-            result.append({'decision_round_ts':ts,'symbol':symbol,'weighted_total_score':score,'is_openable':ok,'rejection_reason':reason, 'election_result': election_result, 'dynamic_threshold': dynamic_result['min_open_total_score'], 'dynamic_allow_new_positions': dynamic_result['allow_new_positions'], 'dynamic_policy': dynamic_result['policy'], 'dynamic_reason': dynamic_result['reason'], 'market_filter_available':market_rows[ts] is not None, 'market_filter_allow_new_positions':bool(market_rows[ts][0]) if market_rows[ts] else False, 'market_filter_reason':market_rows[ts][1] if market_rows[ts] else 'market_filter_result_missing'})
+            result.append({'decision_round_ts':ts,'symbol':symbol,'weighted_total_score':score,'is_openable':ok,'rejection_reason':reason, 'election_result': election_result, 'dynamic_threshold': dynamic_result['min_open_total_score'], 'dynamic_allow_new_positions': dynamic_result['allow_new_positions'], 'dynamic_policy': dynamic_result['policy'], 'dynamic_reason': dynamic_result['reason'], 'market_filter_available':market_row is not None, 'market_filter_allow_new_positions':bool(market_row[1]) if market_row else False, 'market_filter_reason':market_row[2] if market_row else 'market_filter_result_missing'})
         _ensure_entry_schema(db)
         columns = {row[1] for row in db.execute('PRAGMA table_info(backtest_entry_signals)')}
         if 'election_result_json' not in columns:
