@@ -8,6 +8,7 @@ from pathlib import Path
 import db_config
 from openable_symbol_settings import get_settings as get_openable_settings
 from dynamic_open_threshold import DEFAULT_SETTINGS as DYNAMIC_DEFAULTS
+from scoring_rule_election import get_settings as get_rule_election_settings
 BACKTEST_DB_PATH=f"{db_config.DATA_DIR}/backtest.db"
 
 
@@ -62,11 +63,15 @@ def run_backtest(start_ts: int, end_ts: int, weights: dict[int, int]) -> dict:
     source = Path(db_config.SCORING_DB_PATH).resolve().as_uri() + "?mode=ro"
     Path(BACKTEST_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as out, out, closing(sqlite3.connect(source, uri=True)) as src:
-        out.execute('CREATE TABLE IF NOT EXISTS backtest_runs (id INTEGER PRIMARY KEY, started_at INTEGER, start_ts INTEGER, end_ts INTEGER, weights_json TEXT NOT NULL)')
+        out.execute('CREATE TABLE IF NOT EXISTS backtest_runs (id INTEGER PRIMARY KEY, started_at INTEGER, start_ts INTEGER, end_ts INTEGER, weights_json TEXT NOT NULL, election_config_json TEXT)')
+        run_columns = {row[1] for row in out.execute('PRAGMA table_info(backtest_runs)')}
+        if 'election_config_json' not in run_columns:
+            out.execute('ALTER TABLE backtest_runs ADD COLUMN election_config_json TEXT')
         out.execute('CREATE TABLE IF NOT EXISTS backtest_signals (run_id INTEGER, decision_round_ts INTEGER, symbol TEXT, raw_total_score INTEGER, weighted_total_score REAL, is_open_signal INTEGER, PRIMARY KEY(run_id,decision_round_ts,symbol))')
         out.execute('CREATE TABLE IF NOT EXISTS backtest_entry_signals (run_id INTEGER,decision_round_ts INTEGER,symbol TEXT,weighted_total_score REAL,is_openable INTEGER,rejection_reason TEXT,PRIMARY KEY(run_id,decision_round_ts,symbol))')
         out.execute('DELETE FROM backtest_entry_signals'); out.execute('DELETE FROM backtest_signals'); out.execute('DELETE FROM backtest_runs')
-        run_id=out.execute('INSERT INTO backtest_runs VALUES(NULL,?,?,?,?)',(int(time.time()*1000),start_ts,end_ts,json.dumps({"mode": "nonzero_hit_v1", "scores": weights}, sort_keys=True))).lastrowid
+        election_snapshot = get_rule_election_settings(db_config.CONFIG_DB_PATH)
+        run_id=out.execute('INSERT INTO backtest_runs (started_at,start_ts,end_ts,weights_json,election_config_json) VALUES(?,?,?,?,?)',(int(time.time()*1000),start_ts,end_ts,json.dumps({"mode": "nonzero_hit_v1", "scores": weights}, sort_keys=True),json.dumps(election_snapshot, sort_keys=True))).lastrowid
         cols=', '.join(f'rule{i}_score' for i in range(1,19))
         signals = 0
         rows=src.execute(f'SELECT symbol,decision_round_ts,total_score,{cols} FROM symbol_total_scores WHERE decision_round_ts BETWEEN ? AND ? ORDER BY decision_round_ts,total_score DESC,symbol',(start_ts,end_ts))
@@ -89,29 +94,114 @@ def latest_run() -> dict | None:
         if run is None: return None
         result = dict(run); result['rows'] = latest_results(result['id'])
         result['entry_rows'] = [dict(r) for r in db.execute('SELECT * FROM backtest_entry_signals WHERE run_id=? ORDER BY decision_round_ts,weighted_total_score DESC',(result['id'],))]
+        table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='backtest_dynamic_threshold_rounds'").fetchone()
+        result['dynamic_threshold_rounds'] = ([dict(r) for r in db.execute('SELECT * FROM backtest_dynamic_threshold_rounds WHERE run_id=? ORDER BY decision_round_ts',(result['id'],))] if table else [])
         result['run_id'] = result.pop('id')
         return result
 
 def _ensure_entry_schema(db):
     db.execute("CREATE TABLE IF NOT EXISTS backtest_entry_signals (run_id INTEGER, decision_round_ts INTEGER, symbol TEXT, weighted_total_score REAL, is_openable INTEGER, rejection_reason TEXT, PRIMARY KEY(run_id, decision_round_ts, symbol))")
     columns = {row[1] for row in db.execute("PRAGMA table_info(backtest_entry_signals)")}
-    for name, definition in (("market_filter_available", "INTEGER NOT NULL DEFAULT 0"), ("market_filter_allow_new_positions", "INTEGER NOT NULL DEFAULT 0"), ("market_filter_reason", "TEXT NOT NULL DEFAULT ''")):
+    for name, definition in (("market_filter_available", "INTEGER NOT NULL DEFAULT 0"), ("market_filter_allow_new_positions", "INTEGER NOT NULL DEFAULT 0"), ("market_filter_reason", "TEXT NOT NULL DEFAULT ''"), ("dynamic_threshold", "INTEGER"), ("dynamic_allow_new_positions", "INTEGER NOT NULL DEFAULT 0"), ("dynamic_policy", "TEXT NOT NULL DEFAULT ''"), ("dynamic_reason", "TEXT NOT NULL DEFAULT ''")):
         if name not in columns:
             db.execute(f"ALTER TABLE backtest_entry_signals ADD COLUMN {name} {definition}")
 
+
+def _ensure_dynamic_schema(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS backtest_dynamic_threshold_rounds (
+        run_id INTEGER NOT NULL, decision_round_ts INTEGER NOT NULL,
+        window_start_ts INTEGER NOT NULL, window_end_ts INTEGER NOT NULL,
+        highest_total_score REAL, highest_symbol TEXT, highest_score_round_ts INTEGER,
+        min_open_total_score INTEGER, allow_new_positions INTEGER NOT NULL,
+        policy TEXT NOT NULL, reason TEXT NOT NULL,
+        PRIMARY KEY(run_id, decision_round_ts))""")
+
+
+def _calculate_dynamic_rounds(db, run_id: int, rows: list[tuple], settings: dict) -> dict[int, dict]:
+    _ensure_dynamic_schema(db)
+    window_ms = int(settings["window_hours"]) * 60 * 60_000
+    grouped = {}
+    for ts, _symbol, score in rows:
+        grouped.setdefault(int(ts), []).append(float(score))
+    results = {}
+    for ts in sorted(grouped):
+        start = ts - window_ms
+        row = db.execute("""SELECT symbol, decision_round_ts, weighted_total_score
+            FROM backtest_signals WHERE run_id=? AND decision_round_ts>? AND decision_round_ts<=?
+            ORDER BY weighted_total_score DESC, decision_round_ts DESC, symbol ASC LIMIT 1""",
+            (run_id, start, ts)).fetchone()
+        highest = float(row[2]) if row else None
+        if highest is None:
+            threshold, allow, policy = None, False, "no_new_positions"
+            reason = f"no_scores_in_last_{settings['window_hours']}h"
+        elif highest >= settings["unrestricted_score"]:
+            threshold, allow, policy = None, True, "no_min_open_threshold"
+            reason = f"highest_score_gte_{settings['unrestricted_score']}"
+        elif highest >= settings["restricted_score_floor"]:
+            threshold, allow, policy = settings["min_open_total_score"], True, "trend_standard_or_above_only"
+            reason = f"highest_score_{settings['restricted_score_floor']}_to_{settings['unrestricted_score'] - 1}"
+        else:
+            threshold, allow, policy = None, False, "no_new_positions"
+            reason = f"highest_score_lt_{settings['restricted_score_floor']}"
+        result = {"window_start_ts": start, "window_end_ts": ts, "highest_total_score": highest,
+                  "highest_symbol": row[0] if row else None, "highest_score_round_ts": row[1] if row else None,
+                  "min_open_total_score": threshold, "allow_new_positions": allow,
+                  "policy": policy, "reason": reason}
+        results[ts] = result
+        db.execute("""INSERT OR REPLACE INTO backtest_dynamic_threshold_rounds
+            (run_id,decision_round_ts,window_start_ts,window_end_ts,highest_total_score,highest_symbol,
+             highest_score_round_ts,min_open_total_score,allow_new_positions,policy,reason)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)""", (run_id, ts, start, ts, highest, result["highest_symbol"],
+            result["highest_score_round_ts"], threshold, int(allow), policy, reason))
+    return results
+
+
+def _evaluate_election(election: dict, rule_scores: dict[int, int | float | None]) -> dict:
+    results = []
+    for config in election.get("configurations", []):
+        if not config.get("enabled"):
+            continue
+        required = [r["rule_id"] for r in config.get("rules", []) if r.get("status") == "required"]
+        optional = [r["rule_id"] for r in config.get("rules", []) if r.get("status") == "optional"]
+        missing = [rule_id for rule_id in required if not rule_scores.get(rule_id)]
+        optional_hits = sum(bool(rule_scores.get(rule_id)) for rule_id in optional)
+        qualified = not missing and optional_hits >= int(config.get("optional_min", 0))
+        results.append({"key": config.get("key", ""), "qualified": qualified,
+                        "missing_required_rules": missing, "optional_hits": optional_hits,
+                        "optional_min": int(config.get("optional_min", 0))})
+    qualified = (all(item["qualified"] for item in results)
+                 if election.get("combination_mode") == "all"
+                 else any(item["qualified"] for item in results))
+    if not results:
+        qualified = False
+    return {"qualified": qualified, "configurations": results,
+            "reason": "" if qualified else "scoring_rule_election_not_satisfied"}
+
 def run_entry_backtest(run_id:int)->list[dict]:
-    threshold=dynamic_settings()["min_open_total_score"]
+    settings = dynamic_settings()
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db, closing(sqlite3.connect(Path(db_config.SCORING_DB_PATH).resolve().as_uri()+'?mode=ro',uri=True)) as src, closing(sqlite3.connect(Path(db_config.MARKET_DB_PATH).resolve().as_uri()+'?mode=ro',uri=True)) as market:
+        run = db.execute('SELECT election_config_json FROM backtest_runs WHERE id=?',(run_id,)).fetchone()
+        election = json.loads(run[0]) if run and run[0] else get_rule_election_settings(db_config.CONFIG_DB_PATH)
         rows=db.execute('SELECT decision_round_ts,symbol,weighted_total_score FROM backtest_signals WHERE run_id=?',(run_id,)).fetchall(); result=[]
+        dynamic_rounds = _calculate_dynamic_rounds(db, run_id, rows, settings)
         market_rows={}
         for ts, *_ in rows:
             market_rows[ts]=market.execute('SELECT allow_new_positions,reason,allusdt_24h_delta FROM market_filter_rounds WHERE decision_round_ts=?',(ts,)).fetchone()
         for ts,symbol,score in rows:
+            score_row = src.execute('SELECT ' + ','.join(f'rule{i}_score' for i in range(1,19)) + ' FROM symbol_total_scores WHERE decision_round_ts=? AND symbol=?',(ts,symbol)).fetchone()
+            rule_scores = {i: score_row[i-1] for i in range(1,19)} if score_row else {}
+            election_result = _evaluate_election(election, rule_scores)
+            dynamic_result = dynamic_rounds[ts]
             abnormal=src.execute('SELECT 1 FROM abnormal_wick_events WHERE decision_round_ts=? AND symbol=?',(ts,symbol)).fetchone() is not None
             cooldown=src.execute('SELECT 1 FROM current_round_cooldown_symbols WHERE decision_round_ts=? AND symbol=?',(ts,symbol)).fetchone() is not None
             market_ok=market_rows[ts] is not None and bool(market_rows[ts][0])
-            ok=score>=threshold and market_ok and not abnormal and not cooldown
-            result.append({'decision_round_ts':ts,'symbol':symbol,'weighted_total_score':score,'is_openable':ok,'rejection_reason':'' if ok else 'market_filter_missing_or_blocked' if not market_ok else 'score_below_threshold' if score<threshold else 'abnormal_wick' if abnormal else 'cooldown', 'market_filter_available':market_rows[ts] is not None, 'market_filter_allow_new_positions':bool(market_rows[ts][0]) if market_rows[ts] else False, 'market_filter_reason':market_rows[ts][1] if market_rows[ts] else 'market_filter_result_missing'})
+            threshold_ok = dynamic_result['min_open_total_score'] is None or score >= dynamic_result['min_open_total_score']
+            ok=dynamic_result['allow_new_positions'] and threshold_ok and election_result['qualified'] and market_ok and not abnormal and not cooldown
+            reason = '' if ok else 'dynamic_threshold_no_new_positions' if not dynamic_result['allow_new_positions'] else 'scoring_rule_election_not_satisfied' if not election_result['qualified'] else 'market_filter_missing_or_blocked' if not market_ok else 'score_below_threshold' if not threshold_ok else 'abnormal_wick' if abnormal else 'cooldown'
+            result.append({'decision_round_ts':ts,'symbol':symbol,'weighted_total_score':score,'is_openable':ok,'rejection_reason':reason, 'election_result': election_result, 'dynamic_threshold': dynamic_result['min_open_total_score'], 'dynamic_allow_new_positions': dynamic_result['allow_new_positions'], 'dynamic_policy': dynamic_result['policy'], 'dynamic_reason': dynamic_result['reason'], 'market_filter_available':market_rows[ts] is not None, 'market_filter_allow_new_positions':bool(market_rows[ts][0]) if market_rows[ts] else False, 'market_filter_reason':market_rows[ts][1] if market_rows[ts] else 'market_filter_result_missing'})
         _ensure_entry_schema(db)
-        db.executemany('INSERT OR REPLACE INTO backtest_entry_signals (run_id,decision_round_ts,symbol,weighted_total_score,is_openable,rejection_reason,market_filter_available,market_filter_allow_new_positions,market_filter_reason) VALUES(?,?,?,?,?,?,?,?,?)',[(run_id,r['decision_round_ts'],r['symbol'],r['weighted_total_score'],int(r['is_openable']),r['rejection_reason'],int(r['market_filter_available']),int(r['market_filter_allow_new_positions']),r['market_filter_reason']) for r in result]); db.commit()
+        columns = {row[1] for row in db.execute('PRAGMA table_info(backtest_entry_signals)')}
+        if 'election_result_json' not in columns:
+            db.execute("ALTER TABLE backtest_entry_signals ADD COLUMN election_result_json TEXT NOT NULL DEFAULT '{}' ")
+        db.executemany('INSERT OR REPLACE INTO backtest_entry_signals (run_id,decision_round_ts,symbol,weighted_total_score,is_openable,rejection_reason,market_filter_available,market_filter_allow_new_positions,market_filter_reason,election_result_json,dynamic_threshold,dynamic_allow_new_positions,dynamic_policy,dynamic_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',[(run_id,r['decision_round_ts'],r['symbol'],r['weighted_total_score'],int(r['is_openable']),r['rejection_reason'],int(r['market_filter_available']),int(r['market_filter_allow_new_positions']),r['market_filter_reason'],json.dumps(r['election_result'], sort_keys=True),r['dynamic_threshold'],int(r['dynamic_allow_new_positions']),r['dynamic_policy'],r['dynamic_reason']) for r in result]); db.commit()
     return result
