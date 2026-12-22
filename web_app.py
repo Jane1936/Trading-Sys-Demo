@@ -3067,6 +3067,9 @@ def backtest_scoring_api():
         return jsonify(result)
     except (KeyError,TypeError,ValueError,sqlite3.Error) as exc:
         return jsonify({"error":str(exc)}),400
+    except Exception:
+        app.logger.exception("Backtest request failed unexpectedly")
+        return jsonify({"error": "回测服务暂时不可用，请查看服务日志"}), 503
 
 @app.get("/api/backtest/dynamic-threshold")
 def backtest_dynamic_threshold():
