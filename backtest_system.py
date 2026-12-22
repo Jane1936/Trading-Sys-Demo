@@ -8,8 +8,31 @@ from pathlib import Path
 import db_config
 from openable_symbol_settings import get_settings as get_openable_settings
 from dynamic_open_threshold import DEFAULT_SETTINGS as DYNAMIC_DEFAULTS
-from scoring_rule_election import get_settings as get_rule_election_settings
+from scoring_rule_election import get_settings as get_rule_election_settings, CONFIG_KEYS, COMBINATION_MODES, RULE_STATUSES
 BACKTEST_DB_PATH=f"{db_config.DATA_DIR}/backtest.db"
+
+def election_settings(items=None):
+    Path(BACKTEST_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS backtest_election_settings (id INTEGER PRIMARY KEY CHECK(id=1), config_json TEXT NOT NULL)")
+        if items is not None:
+            if not isinstance(items, dict) or items.get("combination_mode") not in COMBINATION_MODES:
+                raise ValueError("评分规则选举配置无效")
+            configs = items.get("configurations")
+            if not isinstance(configs, list) or [c.get("key") for c in configs] != list(CONFIG_KEYS):
+                raise ValueError("评分规则选举必须包含 A、B、C、D、E")
+            for config in configs:
+                if not isinstance(config.get("enabled"), bool) or not isinstance(config.get("optional_min"), int):
+                    raise ValueError("评分规则选举配置格式无效")
+                if not isinstance(config.get("rules"), list) or len(config["rules"]) != 18:
+                    raise ValueError("每个选举配置必须包含 18 条规则")
+                if any(r.get("status") not in RULE_STATUSES for r in config["rules"]):
+                    raise ValueError("规则状态必须是 required、optional 或 ignored")
+            if not any(c["enabled"] for c in configs):
+                raise ValueError("至少启用一个评分规则选举配置")
+            db.execute("INSERT OR REPLACE INTO backtest_election_settings VALUES(1,?)", (json.dumps(items, ensure_ascii=False, sort_keys=True),))
+        row = db.execute("SELECT config_json FROM backtest_election_settings WHERE id=1").fetchone()
+    return json.loads(row[0]) if row else get_rule_election_settings(db_config.CONFIG_DB_PATH)
 
 
 def validate_weights(items):
@@ -62,6 +85,7 @@ def run_backtest(start_ts: int, end_ts: int, weights: dict[int, int]) -> dict:
         raise ValueError("回测结束时间不能晚于当前时间")
     source = Path(db_config.SCORING_DB_PATH).resolve().as_uri() + "?mode=ro"
     Path(BACKTEST_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    election_snapshot = election_settings()
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as out, out, closing(sqlite3.connect(source, uri=True)) as src:
         out.execute('CREATE TABLE IF NOT EXISTS backtest_runs (id INTEGER PRIMARY KEY, started_at INTEGER, start_ts INTEGER, end_ts INTEGER, weights_json TEXT NOT NULL, election_config_json TEXT)')
         run_columns = {row[1] for row in out.execute('PRAGMA table_info(backtest_runs)')}
@@ -72,7 +96,6 @@ def run_backtest(start_ts: int, end_ts: int, weights: dict[int, int]) -> dict:
         out.execute('CREATE INDEX IF NOT EXISTS idx_backtest_signals_run_round ON backtest_signals(run_id, decision_round_ts, weighted_total_score DESC)')
         out.execute('CREATE INDEX IF NOT EXISTS idx_backtest_entry_run_round ON backtest_entry_signals(run_id, decision_round_ts, weighted_total_score DESC)')
         out.execute('DELETE FROM backtest_entry_signals'); out.execute('DELETE FROM backtest_signals'); out.execute('DELETE FROM backtest_runs')
-        election_snapshot = get_rule_election_settings(db_config.CONFIG_DB_PATH)
         run_id=out.execute('INSERT INTO backtest_runs (started_at,start_ts,end_ts,weights_json,election_config_json) VALUES(?,?,?,?,?)',(int(time.time()*1000),start_ts,end_ts,json.dumps({"mode": "nonzero_hit_v1", "scores": weights}, sort_keys=True),json.dumps(election_snapshot, sort_keys=True))).lastrowid
         cols=', '.join(f'rule{i}_score' for i in range(1,19))
         signals = 0
