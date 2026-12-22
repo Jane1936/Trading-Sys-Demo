@@ -71,3 +71,30 @@ def test_nonzero_hits_sum_once(rules):
     result = bt.run_backtest(1, 900000, weights)
     row = bt.latest_results(result["run_id"])[0]
     assert (row["raw_total_score"], row["weighted_total_score"]) == (7, 26)
+
+
+def test_run_snapshot_contains_election_settings(rules, monkeypatch, tmp_path):
+    settings = {"configurations": [{"key": "A", "enabled": True, "optional_min": 1,
+                                    "rules": [{"rule_id": 1, "status": "required"}]}],
+                "combination_mode": "any", "automation": {"enabled": False}}
+    monkeypatch.setattr(bt, "get_rule_election_settings", lambda _path: settings)
+    with sqlite3.connect(bt.db_config.SCORING_DB_PATH) as db:
+        cols = ",".join(f"rule{i}_score" for i in range(1, 19))
+        db.execute(f"CREATE TABLE symbol_total_scores(symbol,decision_round_ts,total_score,{cols})")
+        db.execute("INSERT INTO symbol_total_scores VALUES('BTC',900000,4,4" + ",0"*17 + ")")
+    result = bt.run_backtest(1, 900000, bt.validate_weights(rules))
+    with sqlite3.connect(bt.BACKTEST_DB_PATH) as db:
+        snapshot = db.execute("SELECT election_config_json FROM backtest_runs WHERE id=?", (result["run_id"],)).fetchone()[0]
+    assert '"combination_mode": "any"' in snapshot
+
+
+def test_election_evaluates_required_and_optional_rules():
+    election = {"combination_mode": "any", "configurations": [{
+        "key": "A", "enabled": True, "optional_min": 1,
+        "rules": [{"rule_id": 1, "status": "required"},
+                  {"rule_id": 2, "status": "optional"},
+                  {"rule_id": 3, "status": "optional"}]}]}
+    assert bt._evaluate_election(election, {1: 1, 2: 0, 3: 2})["qualified"] is True
+    result = bt._evaluate_election(election, {1: 0, 2: 2, 3: 0})
+    assert result["qualified"] is False
+    assert result["configurations"][0]["missing_required_rules"] == [1]
