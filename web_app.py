@@ -3063,7 +3063,7 @@ def backtest_scoring_api():
         result=backtest_system.run_backtest(int(payload["start_ts"]),int(payload["end_ts"]),weights)
         result["rows"]=backtest_system.latest_results(result["run_id"])
         result["entry_rows"]=backtest_system.run_entry_backtest(result["run_id"])
-        result["dynamic_threshold_rounds"] = backtest_system.latest_run().get("dynamic_threshold_rounds", [])
+        result["dynamic_threshold_rounds"] = backtest_system.dynamic_threshold_results(result["run_id"])
         return jsonify(result)
     except (KeyError,TypeError,ValueError,sqlite3.Error) as exc:
         return jsonify({"error":str(exc)}),400

@@ -69,23 +69,38 @@ def run_backtest(start_ts: int, end_ts: int, weights: dict[int, int]) -> dict:
             out.execute('ALTER TABLE backtest_runs ADD COLUMN election_config_json TEXT')
         out.execute('CREATE TABLE IF NOT EXISTS backtest_signals (run_id INTEGER, decision_round_ts INTEGER, symbol TEXT, raw_total_score INTEGER, weighted_total_score REAL, is_open_signal INTEGER, PRIMARY KEY(run_id,decision_round_ts,symbol))')
         out.execute('CREATE TABLE IF NOT EXISTS backtest_entry_signals (run_id INTEGER,decision_round_ts INTEGER,symbol TEXT,weighted_total_score REAL,is_openable INTEGER,rejection_reason TEXT,PRIMARY KEY(run_id,decision_round_ts,symbol))')
+        out.execute('CREATE INDEX IF NOT EXISTS idx_backtest_signals_run_round ON backtest_signals(run_id, decision_round_ts, weighted_total_score DESC)')
+        out.execute('CREATE INDEX IF NOT EXISTS idx_backtest_entry_run_round ON backtest_entry_signals(run_id, decision_round_ts, weighted_total_score DESC)')
         out.execute('DELETE FROM backtest_entry_signals'); out.execute('DELETE FROM backtest_signals'); out.execute('DELETE FROM backtest_runs')
         election_snapshot = get_rule_election_settings(db_config.CONFIG_DB_PATH)
         run_id=out.execute('INSERT INTO backtest_runs (started_at,start_ts,end_ts,weights_json,election_config_json) VALUES(?,?,?,?,?)',(int(time.time()*1000),start_ts,end_ts,json.dumps({"mode": "nonzero_hit_v1", "scores": weights}, sort_keys=True),json.dumps(election_snapshot, sort_keys=True))).lastrowid
         cols=', '.join(f'rule{i}_score' for i in range(1,19))
         signals = 0
         rows=src.execute(f'SELECT symbol,decision_round_ts,total_score,{cols} FROM symbol_total_scores WHERE decision_round_ts BETWEEN ? AND ? ORDER BY decision_round_ts,total_score DESC,symbol',(start_ts,end_ts))
+        signal_values = []
         for row in rows:
             # Historical zero cannot distinguish a miss from a zero-point hit.
             score = sum(weights[i] for i, value in enumerate(row[3:], 1)
                         if value is not None and value != 0)
             signals += int(score > 0)
-            out.execute('INSERT INTO backtest_signals (run_id,decision_round_ts,symbol,raw_total_score,weighted_total_score,is_open_signal) VALUES(?,?,?,?,?,?)',(run_id,row[1],row[0],row[2],score,int(score>0)))
+            signal_values.append((run_id,row[1],row[0],row[2],score,int(score>0)))
+        out.executemany('INSERT INTO backtest_signals (run_id,decision_round_ts,symbol,raw_total_score,weighted_total_score,is_open_signal) VALUES(?,?,?,?,?,?)', signal_values)
     return {'run_id':run_id,'signals':signals,'start_ts':start_ts,'end_ts':end_ts}
 def latest_results(run_id:int)->list[dict]:
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as conn:
         conn.row_factory=sqlite3.Row
         return [dict(r) for r in conn.execute('SELECT * FROM backtest_signals WHERE run_id=? ORDER BY decision_round_ts,weighted_total_score DESC',(run_id,))]
+
+
+def dynamic_threshold_results(run_id: int) -> list[dict]:
+    with closing(sqlite3.connect(BACKTEST_DB_PATH)) as conn:
+        conn.row_factory = sqlite3.Row
+        table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='backtest_dynamic_threshold_rounds'").fetchone()
+        if table is None:
+            return []
+        return [dict(r) for r in conn.execute(
+            'SELECT * FROM backtest_dynamic_threshold_rounds WHERE run_id=? ORDER BY decision_round_ts',
+            (run_id,))]
 
 def latest_run() -> dict | None:
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db:
