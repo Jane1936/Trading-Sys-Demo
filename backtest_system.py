@@ -92,6 +92,13 @@ def latest_run() -> dict | None:
         result['run_id'] = result.pop('id')
         return result
 
+def _ensure_entry_schema(db):
+    db.execute("CREATE TABLE IF NOT EXISTS backtest_entry_signals (run_id INTEGER, decision_round_ts INTEGER, symbol TEXT, weighted_total_score REAL, is_openable INTEGER, rejection_reason TEXT, PRIMARY KEY(run_id, decision_round_ts, symbol))")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(backtest_entry_signals)")}
+    for name, definition in (("market_filter_available", "INTEGER NOT NULL DEFAULT 0"), ("market_filter_allow_new_positions", "INTEGER NOT NULL DEFAULT 0"), ("market_filter_reason", "TEXT NOT NULL DEFAULT ''")):
+        if name not in columns:
+            db.execute(f"ALTER TABLE backtest_entry_signals ADD COLUMN {name} {definition}")
+
 def run_entry_backtest(run_id:int)->list[dict]:
     threshold=dynamic_settings()["min_open_total_score"]
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db, closing(sqlite3.connect(Path(db_config.SCORING_DB_PATH).resolve().as_uri()+'?mode=ro',uri=True)) as src, closing(sqlite3.connect(Path(db_config.MARKET_DB_PATH).resolve().as_uri()+'?mode=ro',uri=True)) as market:
@@ -105,6 +112,6 @@ def run_entry_backtest(run_id:int)->list[dict]:
             market_ok=market_rows[ts] is not None and bool(market_rows[ts][0])
             ok=score>=threshold and market_ok and not abnormal and not cooldown
             result.append({'decision_round_ts':ts,'symbol':symbol,'weighted_total_score':score,'is_openable':ok,'rejection_reason':'' if ok else 'market_filter_missing_or_blocked' if not market_ok else 'score_below_threshold' if score<threshold else 'abnormal_wick' if abnormal else 'cooldown', 'market_filter_available':market_rows[ts] is not None, 'market_filter_allow_new_positions':bool(market_rows[ts][0]) if market_rows[ts] else False, 'market_filter_reason':market_rows[ts][1] if market_rows[ts] else 'market_filter_result_missing'})
-        db.execute('CREATE TABLE IF NOT EXISTS backtest_entry_signals(run_id,decision_round_ts,symbol,weighted_total_score,is_openable,rejection_reason,market_filter_available,market_filter_allow_new_positions,market_filter_reason,PRIMARY KEY(run_id,decision_round_ts,symbol))')
-        db.executemany('INSERT OR REPLACE INTO backtest_entry_signals VALUES(?,?,?,?,?,?,?,?,?)',[(run_id,r['decision_round_ts'],r['symbol'],r['weighted_total_score'],int(r['is_openable']),r['rejection_reason'],int(r['market_filter_available']),int(r['market_filter_allow_new_positions']),r['market_filter_reason']) for r in result]); db.commit()
+        _ensure_entry_schema(db)
+        db.executemany('INSERT OR REPLACE INTO backtest_entry_signals (run_id,decision_round_ts,symbol,weighted_total_score,is_openable,rejection_reason,market_filter_available,market_filter_allow_new_positions,market_filter_reason) VALUES(?,?,?,?,?,?,?,?,?)',[(run_id,r['decision_round_ts'],r['symbol'],r['weighted_total_score'],int(r['is_openable']),r['rejection_reason'],int(r['market_filter_available']),int(r['market_filter_allow_new_positions']),r['market_filter_reason']) for r in result]); db.commit()
     return result
