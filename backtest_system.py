@@ -75,7 +75,7 @@ def run_backtest(start_ts: int, end_ts: int, weights: dict[int, int]) -> dict:
             score = sum(weights[i] for i, value in enumerate(row[3:], 1)
                         if value is not None and value != 0)
             signals += int(score > 0)
-            out.execute('INSERT INTO backtest_signals VALUES(?,?,?,?,?,?)',(run_id,row[1],row[0],row[2],score,int(score>0)))
+            out.execute('INSERT INTO backtest_signals VALUES(?,?,?,?,?,?,?,?,?)',(run_id,row[1],row[0],row[2],score,int(score>0)))
     return {'run_id':run_id,'signals':signals,'start_ts':start_ts,'end_ts':end_ts}
 def latest_results(run_id:int)->list[dict]:
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as conn:
@@ -94,13 +94,17 @@ def latest_run() -> dict | None:
 
 def run_entry_backtest(run_id:int)->list[dict]:
     threshold=dynamic_settings()["min_open_total_score"]
-    with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db, closing(sqlite3.connect(Path(db_config.SCORING_DB_PATH).resolve().as_uri()+'?mode=ro',uri=True)) as src:
+    with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db, closing(sqlite3.connect(Path(db_config.SCORING_DB_PATH).resolve().as_uri()+'?mode=ro',uri=True)) as src, closing(sqlite3.connect(Path(db_config.MARKET_DB_PATH).resolve().as_uri()+'?mode=ro',uri=True)) as market:
         rows=db.execute('SELECT decision_round_ts,symbol,weighted_total_score FROM backtest_signals WHERE run_id=?',(run_id,)).fetchall(); result=[]
+        market_rows={}
+        for ts, *_ in rows:
+            market_rows[ts]=market.execute('SELECT allow_new_positions,reason,allusdt_24h_delta FROM market_filter_rounds WHERE decision_round_ts=?',(ts,)).fetchone()
         for ts,symbol,score in rows:
             abnormal=src.execute('SELECT 1 FROM abnormal_wick_events WHERE decision_round_ts=? AND symbol=?',(ts,symbol)).fetchone() is not None
             cooldown=src.execute('SELECT 1 FROM current_round_cooldown_symbols WHERE decision_round_ts=? AND symbol=?',(ts,symbol)).fetchone() is not None
-            ok=score>=threshold and not abnormal and not cooldown
-            result.append({'decision_round_ts':ts,'symbol':symbol,'weighted_total_score':score,'is_openable':ok,'rejection_reason':'' if ok else 'score_below_threshold' if score<threshold else 'abnormal_wick' if abnormal else 'cooldown'})
-        db.execute('CREATE TABLE IF NOT EXISTS backtest_entry_signals(run_id,decision_round_ts,symbol,weighted_total_score,is_openable,rejection_reason,PRIMARY KEY(run_id,decision_round_ts,symbol))')
-        db.executemany('INSERT OR REPLACE INTO backtest_entry_signals VALUES(?,?,?,?,?,?)',[(run_id,r['decision_round_ts'],r['symbol'],r['weighted_total_score'],int(r['is_openable']),r['rejection_reason']) for r in result]); db.commit()
+            market_ok=market_rows[ts] is not None and bool(market_rows[ts][0])
+            ok=score>=threshold and market_ok and not abnormal and not cooldown
+            result.append({'decision_round_ts':ts,'symbol':symbol,'weighted_total_score':score,'is_openable':ok,'rejection_reason':'' if ok else 'market_filter_missing_or_blocked' if not market_ok else 'score_below_threshold' if score<threshold else 'abnormal_wick' if abnormal else 'cooldown', 'market_filter_available':market_rows[ts] is not None, 'market_filter_allow_new_positions':bool(market_rows[ts][0]) if market_rows[ts] else False, 'market_filter_reason':market_rows[ts][1] if market_rows[ts] else 'market_filter_result_missing'})
+        db.execute('CREATE TABLE IF NOT EXISTS backtest_entry_signals(run_id,decision_round_ts,symbol,weighted_total_score,is_openable,rejection_reason,market_filter_available,market_filter_allow_new_positions,market_filter_reason,PRIMARY KEY(run_id,decision_round_ts,symbol))')
+        db.executemany('INSERT OR REPLACE INTO backtest_entry_signals VALUES(?,?,?,?,?,?,?,?,?)',[(run_id,r['decision_round_ts'],r['symbol'],r['weighted_total_score'],int(r['is_openable']),r['rejection_reason'],int(r['market_filter_available']),int(r['market_filter_allow_new_positions']),r['market_filter_reason']) for r in result]); db.commit()
     return result
