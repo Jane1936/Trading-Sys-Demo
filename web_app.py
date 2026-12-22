@@ -3067,6 +3067,17 @@ def backtest_scoring_api():
     except (KeyError,TypeError,ValueError,sqlite3.Error) as exc:
         return jsonify({"error":str(exc)}),400
 
+@app.get("/api/backtest/dynamic-threshold")
+def backtest_dynamic_threshold():
+    return jsonify(backtest_system.dynamic_settings())
+
+@app.put("/api/backtest/dynamic-threshold")
+def save_backtest_dynamic_threshold():
+    try:
+        return jsonify(backtest_system.dynamic_settings(request.get_json(silent=True) or {}))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
 @app.get("/api/backtest/latest")
 def latest_backtest_api():
     return jsonify(backtest_system.latest_run() or {})
