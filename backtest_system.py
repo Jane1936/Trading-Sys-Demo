@@ -2,6 +2,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+import heapq
 from contextlib import closing, contextmanager
 from scoring_system import RULE_SCORE_NAMES, RULE_SCORE_WEIGHT_MAX, load_rule_score_weights
 from pathlib import Path
@@ -63,7 +64,9 @@ def _config_connection():
     legacy = Path(BACKTEST_DB_PATH)
     path = legacy.with_name("backtest_config.db")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as db:
+    with closing(sqlite3.connect(path, timeout=30.0)) as db:
+        db.execute("PRAGMA busy_timeout=30000")
+        db.execute("PRAGMA journal_mode=WAL")
         _initialize_config(db, legacy)
         with db:
             yield db
@@ -176,6 +179,20 @@ def dynamic_threshold_results(run_id: int) -> list[dict]:
             'SELECT * FROM backtest_dynamic_threshold_rounds WHERE run_id=? ORDER BY decision_round_ts',
             (run_id,))]
 
+
+def build_backtest_response(run_id: int) -> dict:
+    with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db:
+        db.row_factory = sqlite3.Row
+        run = db.execute("SELECT * FROM backtest_runs WHERE id=?", (run_id,)).fetchone()
+        if run is None:
+            return {}
+        result = dict(run)
+        result["rows"] = [dict(r) for r in db.execute("SELECT * FROM backtest_signals WHERE run_id=? ORDER BY decision_round_ts,weighted_total_score DESC", (run_id,))]
+        result["entry_rows"] = [dict(r) for r in db.execute("SELECT * FROM backtest_entry_signals WHERE run_id=? ORDER BY decision_round_ts,weighted_total_score DESC", (run_id,))]
+        result["dynamic_threshold_rounds"] = [dict(r) for r in db.execute("SELECT * FROM backtest_dynamic_threshold_rounds WHERE run_id=? ORDER BY decision_round_ts", (run_id,))]
+        result["run_id"] = result.pop("id")
+        return result
+
 def latest_run() -> dict | None:
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db:
         db.row_factory = sqlite3.Row
@@ -215,13 +232,25 @@ def _calculate_dynamic_rounds(db, run_id: int, rows: list[tuple], settings: dict
     for ts, _symbol, score in rows:
         grouped.setdefault(int(ts), []).append(float(score))
     results = {}
+    ordered = sorted((int(ts), float(score), str(symbol)) for ts, symbol, score in rows)
+    heap = []
+    cursor = 0
+    expiry_cursor = 0
+    active = set()
     for ts in sorted(grouped):
         start = ts - window_ms
-        row = db.execute("""SELECT symbol, decision_round_ts, weighted_total_score
-            FROM backtest_signals WHERE run_id=? AND decision_round_ts>? AND decision_round_ts<=?
-            ORDER BY weighted_total_score DESC, decision_round_ts DESC, symbol ASC LIMIT 1""",
-            (run_id, start, ts)).fetchone()
-        highest = float(row[2]) if row else None
+        while cursor < len(ordered) and ordered[cursor][0] <= ts:
+            item = ordered[cursor]
+            active.add(cursor)
+            heapq.heappush(heap, (-item[1], -item[0], item[2], cursor))
+            cursor += 1
+        while expiry_cursor < cursor and ordered[expiry_cursor][0] <= start:
+            active.discard(expiry_cursor)
+            expiry_cursor += 1
+        while heap and (heap[0][3] not in active):
+            heapq.heappop(heap)
+        row = ordered[heap[0][3]] if heap else None
+        highest = row[1] if row else None
         if highest is None:
             threshold, allow, policy = None, False, "no_new_positions"
             reason = f"no_scores_in_last_{settings['window_hours']}h"
@@ -235,7 +264,7 @@ def _calculate_dynamic_rounds(db, run_id: int, rows: list[tuple], settings: dict
             threshold, allow, policy = None, False, "no_new_positions"
             reason = f"highest_score_lt_{settings['restricted_score_floor']}"
         result = {"window_start_ts": start, "window_end_ts": ts, "highest_total_score": highest,
-                  "highest_symbol": row[0] if row else None, "highest_score_round_ts": row[1] if row else None,
+                  "highest_symbol": row[2] if row else None, "highest_score_round_ts": row[0] if row else None,
                   "min_open_total_score": threshold, "allow_new_positions": allow,
                   "policy": policy, "reason": reason}
         results[ts] = result
