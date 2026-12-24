@@ -63,7 +63,9 @@ def _config_connection():
     legacy = Path(BACKTEST_DB_PATH)
     path = legacy.with_name("backtest_config.db")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as db:
+    with closing(sqlite3.connect(path, timeout=30.0)) as db:
+        db.execute("PRAGMA busy_timeout=30000")
+        db.execute("PRAGMA journal_mode=WAL")
         _initialize_config(db, legacy)
         with db:
             yield db
