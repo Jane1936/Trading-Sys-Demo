@@ -2,7 +2,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from scoring_system import RULE_SCORE_NAMES, RULE_SCORE_WEIGHT_MAX, load_rule_score_weights
 from pathlib import Path
 import db_config
@@ -11,10 +11,66 @@ from dynamic_open_threshold import DEFAULT_SETTINGS as DYNAMIC_DEFAULTS
 from scoring_rule_election import get_settings as get_rule_election_settings, CONFIG_KEYS, COMBINATION_MODES, RULE_STATUSES
 BACKTEST_DB_PATH=f"{db_config.DATA_DIR}/backtest.db"
 
+
+_CONFIG_TABLES = {
+    "backtest_hit_scores": (
+        "rule_id INTEGER PRIMARY KEY, weight INTEGER NOT NULL CHECK(weight BETWEEN 0 AND 100)",
+        "rule_id, weight",
+    ),
+    "backtest_dynamic_open_threshold": (
+        "id INTEGER PRIMARY KEY CHECK(id=1), window_hours INTEGER, unrestricted_score INTEGER, "
+        "restricted_score_floor INTEGER, min_open_total_score INTEGER",
+        "id, window_hours, unrestricted_score, restricted_score_floor, min_open_total_score",
+    ),
+    "backtest_election_settings": (
+        "id INTEGER PRIMARY KEY CHECK(id=1), config_json TEXT NOT NULL",
+        "id, config_json",
+    ),
+}
+
+
+def _initialize_config(db, legacy):
+    # Only the dedicated config file uses this schema version. Recheck after
+    # acquiring the writer lock in case another Gunicorn worker migrated it.
+    if db.execute("PRAGMA user_version").fetchone()[0]:
+        return
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("PRAGMA user_version").fetchone()[0]:
+            return
+        for table, (schema, _) in _CONFIG_TABLES.items():
+            db.execute(f"CREATE TABLE IF NOT EXISTS {table} ({schema})")
+        if legacy.exists():
+            uri = legacy.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as source:
+                source.execute("BEGIN")
+                tables = {r[0] for r in source.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}
+                for table, (_, columns) in _CONFIG_TABLES.items():
+                    if table not in tables:
+                        continue
+                    rows = source.execute(f"SELECT {columns} FROM {table}")
+                    params = ",".join("?" for _ in rows.description)
+                    db.executemany(
+                        f"INSERT INTO {table} ({columns}) VALUES ({params}) ON CONFLICT DO NOTHING",
+                        rows,
+                    )
+        db.execute("PRAGMA user_version=1")
+
+
+@contextmanager
+def _config_connection():
+    legacy = Path(BACKTEST_DB_PATH)
+    path = legacy.with_name("backtest_config.db")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as db:
+        _initialize_config(db, legacy)
+        with db:
+            yield db
+
+
 def election_settings(items=None):
-    Path(BACKTEST_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS backtest_election_settings (id INTEGER PRIMARY KEY CHECK(id=1), config_json TEXT NOT NULL)")
+    with _config_connection() as db:
         if items is not None:
             if not isinstance(items, dict) or items.get("combination_mode") not in COMBINATION_MODES:
                 raise ValueError("评分规则选举配置无效")
@@ -52,10 +108,7 @@ def validate_weights(items):
 
 
 def configured_rules(items=None):
-    Path(BACKTEST_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db, db:
-        db.execute("""CREATE TABLE IF NOT EXISTS backtest_hit_scores (
-            rule_id INTEGER PRIMARY KEY, weight INTEGER NOT NULL CHECK(weight BETWEEN 0 AND 100))""")
+    with _config_connection() as db:
         if items is not None:
             weights = validate_weights(items)
             db.executemany("INSERT OR REPLACE INTO backtest_hit_scores VALUES (?, ?)", weights.items())
@@ -66,9 +119,7 @@ def configured_rules(items=None):
 
 
 def dynamic_settings(items=None):
-    Path(BACKTEST_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS backtest_dynamic_open_threshold (id INTEGER PRIMARY KEY CHECK(id=1), window_hours INTEGER, unrestricted_score INTEGER, restricted_score_floor INTEGER, min_open_total_score INTEGER)")
+    with _config_connection() as db:
         if items is not None:
             required=set(DYNAMIC_DEFAULTS); 
             if set(items)!=required: raise ValueError("动态开仓门槛配置不完整")
@@ -128,6 +179,8 @@ def dynamic_threshold_results(run_id: int) -> list[dict]:
 def latest_run() -> dict | None:
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db:
         db.row_factory = sqlite3.Row
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='backtest_runs'").fetchone():
+            return None
         run = db.execute('SELECT * FROM backtest_runs ORDER BY id DESC LIMIT 1').fetchone()
         if run is None: return None
         result = dict(run); result['rows'] = latest_results(result['id'])
@@ -219,7 +272,7 @@ def run_entry_backtest(run_id:int)->list[dict]:
     settings = dynamic_settings()
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db, closing(sqlite3.connect(Path(db_config.SCORING_DB_PATH).resolve().as_uri()+'?mode=ro',uri=True)) as src, closing(sqlite3.connect(Path(db_config.MARKET_DB_PATH).resolve().as_uri()+'?mode=ro',uri=True)) as market:
         run = db.execute('SELECT election_config_json FROM backtest_runs WHERE id=?',(run_id,)).fetchone()
-        election = json.loads(run[0]) if run and run[0] else get_rule_election_settings(db_config.CONFIG_DB_PATH)
+        election = json.loads(run[0]) if run and run[0] else election_settings()
         rows=db.execute('SELECT decision_round_ts,symbol,weighted_total_score FROM backtest_signals WHERE run_id=?',(run_id,)).fetchall(); result=[]
         dynamic_rounds = _calculate_dynamic_rounds(db, run_id, rows, settings)
         timestamps = sorted({int(row[0]) for row in rows})
