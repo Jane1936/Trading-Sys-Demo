@@ -14,6 +14,7 @@ BACKTEST_DB_PATH=f"{db_config.DATA_DIR}/backtest.db"
 
 
 _CONFIG_TABLES = {
+    "backtest_openable_symbol_settings": ("config_json TEXT NOT NULL", "config_json"),
     "backtest_hit_scores": (
         "rule_id INTEGER PRIMARY KEY, weight INTEGER NOT NULL CHECK(weight BETWEEN 0 AND 100)",
         "rule_id, weight",
@@ -28,6 +29,15 @@ _CONFIG_TABLES = {
         "id, config_json",
     ),
 }
+
+def openable_settings(items=None):
+    with _config_connection() as db:
+        if items is not None:
+            if not isinstance(items, dict) or "bands" not in items or "tier_max_percent" not in items:
+                raise ValueError("止损距离与总分映射配置无效")
+            db.execute("INSERT OR REPLACE INTO backtest_openable_symbol_settings VALUES(?)", (json.dumps(items, ensure_ascii=False),))
+        row = db.execute("SELECT config_json FROM backtest_openable_symbol_settings LIMIT 1").fetchone()
+    return json.loads(row[0]) if row else get_openable_settings(db_config.CONFIG_DB_PATH)
 
 
 def _initialize_config(db, legacy):
@@ -141,16 +151,19 @@ def run_backtest(start_ts: int, end_ts: int, weights: dict[int, int]) -> dict:
     Path(BACKTEST_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     election_snapshot = election_settings()
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as out, out, closing(sqlite3.connect(source, uri=True)) as src:
-        out.execute('CREATE TABLE IF NOT EXISTS backtest_runs (id INTEGER PRIMARY KEY, started_at INTEGER, start_ts INTEGER, end_ts INTEGER, weights_json TEXT NOT NULL, election_config_json TEXT)')
+        out.execute('CREATE TABLE IF NOT EXISTS backtest_runs (id INTEGER PRIMARY KEY, started_at INTEGER, start_ts INTEGER, end_ts INTEGER, weights_json TEXT NOT NULL, election_config_json TEXT, openable_settings_json TEXT)')
         run_columns = {row[1] for row in out.execute('PRAGMA table_info(backtest_runs)')}
         if 'election_config_json' not in run_columns:
             out.execute('ALTER TABLE backtest_runs ADD COLUMN election_config_json TEXT')
+        if 'openable_settings_json' not in run_columns:
+            out.execute('ALTER TABLE backtest_runs ADD COLUMN openable_settings_json TEXT')
         out.execute('CREATE TABLE IF NOT EXISTS backtest_signals (run_id INTEGER, decision_round_ts INTEGER, symbol TEXT, raw_total_score INTEGER, weighted_total_score REAL, is_open_signal INTEGER, PRIMARY KEY(run_id,decision_round_ts,symbol))')
         out.execute('CREATE TABLE IF NOT EXISTS backtest_entry_signals (run_id INTEGER,decision_round_ts INTEGER,symbol TEXT,weighted_total_score REAL,is_openable INTEGER,rejection_reason TEXT,PRIMARY KEY(run_id,decision_round_ts,symbol))')
         out.execute('CREATE INDEX IF NOT EXISTS idx_backtest_signals_run_round ON backtest_signals(run_id, decision_round_ts, weighted_total_score DESC)')
         out.execute('CREATE INDEX IF NOT EXISTS idx_backtest_entry_run_round ON backtest_entry_signals(run_id, decision_round_ts, weighted_total_score DESC)')
         out.execute('DELETE FROM backtest_entry_signals'); out.execute('DELETE FROM backtest_signals'); out.execute('DELETE FROM backtest_runs')
-        run_id=out.execute('INSERT INTO backtest_runs (started_at,start_ts,end_ts,weights_json,election_config_json) VALUES(?,?,?,?,?)',(int(time.time()*1000),start_ts,end_ts,json.dumps({"mode": "nonzero_hit_v1", "scores": weights}, sort_keys=True),json.dumps(election_snapshot, sort_keys=True))).lastrowid
+        openable_snapshot = openable_settings()
+        run_id=out.execute('INSERT INTO backtest_runs (started_at,start_ts,end_ts,weights_json,election_config_json,openable_settings_json) VALUES(?,?,?,?,?,?)',(int(time.time()*1000),start_ts,end_ts,json.dumps({"mode": "nonzero_hit_v1", "scores": weights}, sort_keys=True),json.dumps(election_snapshot, sort_keys=True),json.dumps(openable_snapshot, ensure_ascii=False, sort_keys=True))).lastrowid
         cols=', '.join(f'rule{i}_score' for i in range(1,19))
         signals = 0
         rows=src.execute(f'SELECT symbol,decision_round_ts,total_score,{cols} FROM symbol_total_scores WHERE decision_round_ts BETWEEN ? AND ? ORDER BY decision_round_ts,total_score DESC,symbol',(start_ts,end_ts))
@@ -297,11 +310,25 @@ def _evaluate_election(election: dict, rule_scores: dict[int, int | float | None
     return {"qualified": qualified, "configurations": results,
             "reason": "" if qualified else "scoring_rule_election_not_satisfied"}
 
+def _evaluate_distance(score, ratio, settings):
+    band = next((b for b in settings["bands"] if int(b["lower"]) <= score <= int(b["upper"])), None)
+    if band is None:
+        return {"qualified": False, "score_band": "NA", "distance_threshold": None, "distance_tier": "NA", "opening_leverage": "NA", "reason": "total_score_not_in_openable_distance_band"}
+    ratio = None if ratio is None else float(ratio)
+    minimum = float(settings.get("tier_min_percent", 0)) / 100
+    threshold = float(band["distance_threshold_percent"]) / 100
+    tier = "NA" if ratio is None or ratio <= 0 else ("A档" if ratio <= float(settings["tier_max_percent"]["A档"])/100 else "B档" if ratio <= float(settings["tier_max_percent"]["B档"])/100 else "C档" if ratio <= float(settings["tier_max_percent"]["C档"])/100 else "D档")
+    qualified = ratio is not None and minimum < ratio <= threshold
+    reason = "" if qualified else "rule18_distance_ratio_missing" if ratio is None else "zero_distance_ratio_not_openable" if ratio <= 0 else "stop_loss_distance_not_qualified"
+    leverage = band.get("leverages", {}).get(tier, "NA")
+    return {"qualified": qualified, "score_band": band["label"], "distance_threshold": threshold, "distance_tier": tier, "opening_leverage": leverage, "stop_loss_distance_ratio": ratio, "reason": reason}
+
 def run_entry_backtest(run_id:int)->list[dict]:
     settings = dynamic_settings()
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db, closing(sqlite3.connect(Path(db_config.SCORING_DB_PATH).resolve().as_uri()+'?mode=ro',uri=True)) as src, closing(sqlite3.connect(Path(db_config.MARKET_DB_PATH).resolve().as_uri()+'?mode=ro',uri=True)) as market:
-        run = db.execute('SELECT election_config_json FROM backtest_runs WHERE id=?',(run_id,)).fetchone()
+        run = db.execute('SELECT election_config_json,openable_settings_json FROM backtest_runs WHERE id=?',(run_id,)).fetchone()
         election = json.loads(run[0]) if run and run[0] else election_settings()
+        distance_settings = json.loads(run[1]) if run and run[1] else openable_settings()
         rows=db.execute('SELECT decision_round_ts,symbol,weighted_total_score FROM backtest_signals WHERE run_id=?',(run_id,)).fetchall(); result=[]
         dynamic_rounds = _calculate_dynamic_rounds(db, run_id, rows, settings)
         timestamps = sorted({int(row[0]) for row in rows})
@@ -323,6 +350,7 @@ def run_entry_backtest(run_id:int)->list[dict]:
                 [*timestamps, *symbols]).fetchall()}
         abnormal_keys = set()
         cooldown_keys = set()
+        distance_rows = {}
         if timestamps and symbols:
             placeholders_ts = ",".join("?" for _ in timestamps)
             placeholders_symbol = ",".join("?" for _ in symbols)
@@ -333,19 +361,23 @@ def run_entry_backtest(run_id:int)->list[dict]:
             cooldown_keys = {(int(row[0]), str(row[1])) for row in src.execute(
                 f"SELECT decision_round_ts,symbol FROM current_round_cooldown_symbols WHERE decision_round_ts IN ({placeholders_ts}) AND symbol IN ({placeholders_symbol})",
                 params).fetchall()}
+            distance_rows = {(int(row[0]), str(row[1])): row[2] for row in src.execute(
+                f"SELECT decision_round_ts,symbol,stop_loss_distance_ratio FROM symbol_scores_structural_stop_loss_distance WHERE decision_round_ts IN ({placeholders_ts}) AND symbol IN ({placeholders_symbol})", params).fetchall()}
         for ts,symbol,score in rows:
             score_values = score_rows.get((int(ts), str(symbol)))
             rule_scores = {i: score_values[i-1] for i in range(1,19)} if score_values else {}
             election_result = _evaluate_election(election, rule_scores)
             dynamic_result = dynamic_rounds[ts]
+            distance_result = _evaluate_distance(float(score), distance_rows.get((int(ts), str(symbol))), distance_settings)
             abnormal=(int(ts), str(symbol)) in abnormal_keys
             cooldown=(int(ts), str(symbol)) in cooldown_keys
             market_row = market_rows.get(int(ts))
             market_ok=market_row is not None and bool(market_row[1])
             threshold_ok = dynamic_result['min_open_total_score'] is None or score >= dynamic_result['min_open_total_score']
-            ok=dynamic_result['allow_new_positions'] and threshold_ok and election_result['qualified'] and market_ok and not abnormal and not cooldown
+            ok=dynamic_result['allow_new_positions'] and threshold_ok and election_result['qualified'] and market_ok and not abnormal and not cooldown and distance_result['qualified']
             reason = '' if ok else 'dynamic_threshold_no_new_positions' if not dynamic_result['allow_new_positions'] else 'scoring_rule_election_not_satisfied' if not election_result['qualified'] else 'market_filter_missing_or_blocked' if not market_ok else 'score_below_threshold' if not threshold_ok else 'abnormal_wick' if abnormal else 'cooldown'
-            result.append({'decision_round_ts':ts,'symbol':symbol,'weighted_total_score':score,'is_openable':ok,'rejection_reason':reason, 'election_result': election_result, 'dynamic_threshold': dynamic_result['min_open_total_score'], 'dynamic_allow_new_positions': dynamic_result['allow_new_positions'], 'dynamic_policy': dynamic_result['policy'], 'dynamic_reason': dynamic_result['reason'], 'market_filter_available':market_row is not None, 'market_filter_allow_new_positions':bool(market_row[1]) if market_row else False, 'market_filter_reason':market_row[2] if market_row else 'market_filter_result_missing'})
+            if not ok and distance_result['reason'] and reason == '': reason = distance_result['reason']
+            result.append({'decision_round_ts':ts,'symbol':symbol,'weighted_total_score':score,'is_openable':ok,'rejection_reason':reason, 'election_result': election_result, 'distance_result': distance_result, 'dynamic_threshold': dynamic_result['min_open_total_score'], 'dynamic_allow_new_positions': dynamic_result['allow_new_positions'], 'dynamic_policy': dynamic_result['policy'], 'dynamic_reason': dynamic_result['reason'], 'market_filter_available':market_row is not None, 'market_filter_allow_new_positions':bool(market_row[1]) if market_row else False, 'market_filter_reason':market_row[2] if market_row else 'market_filter_result_missing'})
         _ensure_entry_schema(db)
         columns = {row[1] for row in db.execute('PRAGMA table_info(backtest_entry_signals)')}
         if 'election_result_json' not in columns:
