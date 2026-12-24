@@ -3093,6 +3093,17 @@ def save_backtest_election():
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
 
+@app.get("/api/backtest/openable-settings")
+def backtest_openable_settings():
+    return jsonify(backtest_system.openable_settings())
+
+@app.put("/api/backtest/openable-settings")
+def save_backtest_openable_settings():
+    try:
+        return jsonify(backtest_system.openable_settings(request.get_json(silent=True) or {}))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
 @app.get("/api/backtest/latest")
 def latest_backtest_api():
     return jsonify(backtest_system.latest_run() or {})
