@@ -7,7 +7,7 @@ from contextlib import closing, contextmanager
 from scoring_system import RULE_SCORE_NAMES, RULE_SCORE_WEIGHT_MAX, load_rule_score_weights
 from pathlib import Path
 import db_config
-from openable_symbol_settings import get_settings as get_openable_settings
+from openable_symbol_settings import get_settings as get_openable_settings, _validate as validate_openable_settings
 from dynamic_open_threshold import DEFAULT_SETTINGS as DYNAMIC_DEFAULTS
 from scoring_rule_election import get_settings as get_rule_election_settings, CONFIG_KEYS, COMBINATION_MODES, RULE_STATUSES
 BACKTEST_DB_PATH=f"{db_config.DATA_DIR}/backtest.db"
@@ -33,9 +33,9 @@ _CONFIG_TABLES = {
 def openable_settings(items=None):
     with _config_connection() as db:
         if items is not None:
-            if not isinstance(items, dict) or "bands" not in items or "tier_max_percent" not in items:
-                raise ValueError("止损距离与总分映射配置无效")
-            db.execute("INSERT OR REPLACE INTO backtest_openable_symbol_settings VALUES(?)", (json.dumps(items, ensure_ascii=False),))
+            items = validate_openable_settings(items)
+            db.execute("DELETE FROM backtest_openable_symbol_settings")
+            db.execute("INSERT INTO backtest_openable_symbol_settings VALUES(?)", (json.dumps(items, ensure_ascii=False),))
         row = db.execute("SELECT config_json FROM backtest_openable_symbol_settings LIMIT 1").fetchone()
     return json.loads(row[0]) if row else get_openable_settings(db_config.CONFIG_DB_PATH)
 
