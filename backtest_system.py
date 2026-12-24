@@ -43,12 +43,11 @@ def openable_settings(items=None):
 def _initialize_config(db, legacy):
     # Only the dedicated config file uses this schema version. Recheck after
     # acquiring the writer lock in case another Gunicorn worker migrated it.
-    if db.execute("PRAGMA user_version").fetchone()[0]:
+    current_version = db.execute("PRAGMA user_version").fetchone()[0]
+    if current_version >= 2:
         return
     with db:
         db.execute("BEGIN IMMEDIATE")
-        if db.execute("PRAGMA user_version").fetchone()[0]:
-            return
         for table, (schema, _) in _CONFIG_TABLES.items():
             db.execute(f"CREATE TABLE IF NOT EXISTS {table} ({schema})")
         if legacy.exists():
@@ -66,7 +65,7 @@ def _initialize_config(db, legacy):
                         f"INSERT INTO {table} ({columns}) VALUES ({params}) ON CONFLICT DO NOTHING",
                         rows,
                     )
-        db.execute("PRAGMA user_version=1")
+        db.execute("PRAGMA user_version=2")
 
 
 @contextmanager
