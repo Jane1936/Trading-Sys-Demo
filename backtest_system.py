@@ -214,6 +214,10 @@ def build_backtest_response(run_id: int) -> dict:
         result = dict(run)
         result["rows"] = [dict(r) for r in db.execute("SELECT decision_round_ts,COUNT(*) AS signal_count,MAX(weighted_total_score) AS highest_weighted_score FROM backtest_signals WHERE run_id=? GROUP BY decision_round_ts ORDER BY decision_round_ts", (run_id,))]
         result["entry_rows"] = [dict(r) for r in db.execute("SELECT * FROM backtest_entry_signals WHERE run_id=? AND is_openable=1 ORDER BY decision_round_ts,weighted_total_score DESC", (run_id,))]
+        status_rows = db.execute("SELECT decision_round_ts,market_filter_available,market_filter_allow_new_positions,market_filter_reason FROM backtest_entry_signals WHERE run_id=? GROUP BY decision_round_ts", (run_id,)).fetchall()
+        status = {int(r[0]): dict(market_filter_available=bool(r[1]), market_filter_allow_new_positions=bool(r[2]), market_filter_reason=r[3]) for r in status_rows}
+        for row in result["rows"]:
+            row.update(status.get(int(row["decision_round_ts"]), {"market_filter_available": False, "market_filter_allow_new_positions": False, "market_filter_reason": "market_filter_result_missing"}))
         result["dynamic_threshold_rounds"] = [dict(r) for r in db.execute("SELECT * FROM backtest_dynamic_threshold_rounds WHERE run_id=? ORDER BY decision_round_ts", (run_id,))]
         result["run_id"] = result.pop("id")
         return result
