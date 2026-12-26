@@ -392,10 +392,12 @@ def run_entry_backtest(run_id:int)->list[dict]:
             distance_rows = {(int(row[0]), str(row[1])): row[2] for row in src.execute(
                 f"SELECT decision_round_ts,symbol,stop_loss_distance_ratio FROM symbol_scores_structural_stop_loss_distance WHERE decision_round_ts IN ({placeholders_ts}) AND symbol IN ({placeholders_symbol})", params).fetchall()}
             previous_rows = src.execute(
-                f"SELECT symbol,decision_round_ts,total_score FROM symbol_total_scores WHERE decision_round_ts < ? AND symbol IN ({placeholders_symbol}) ORDER BY symbol,decision_round_ts",
-                [max(timestamps), *symbols]).fetchall()
-            for row in previous_rows:
-                previous_scores.setdefault(str(row[0]), []).append((int(row[1]), int(row[2])))
+                f"SELECT t.symbol,t.decision_round_ts,t.total_score FROM symbol_total_scores t "
+                f"JOIN (SELECT symbol,MAX(decision_round_ts) AS decision_round_ts FROM symbol_total_scores "
+                f"WHERE decision_round_ts < ? AND symbol IN ({placeholders_symbol}) GROUP BY symbol) p "
+                f"ON p.symbol=t.symbol AND p.decision_round_ts=t.decision_round_ts",
+                [min(timestamps), *symbols]).fetchall()
+            previous_scores = {str(row[0]): (int(row[1]), int(row[2])) for row in previous_rows}
         for ts,symbol,score in rows:
             score_values = score_rows.get((int(ts), str(symbol)))
             rule_scores = {i: score_values[i-1] for i in range(1,19)} if score_values else {}
@@ -403,8 +405,8 @@ def run_entry_backtest(run_id:int)->list[dict]:
             election_result = _evaluate_election(election, rule_scores, market_row[3] if market_row else None)
             dynamic_result = dynamic_rounds[ts]
             distance_result = _evaluate_distance(float(score), distance_rows.get((int(ts), str(symbol))), distance_settings)
-            history = previous_scores.get(str(symbol), [])
-            prior = next((value for round_ts, value in reversed(history) if round_ts < int(ts)), None)
+            prior_row = previous_scores.get(str(symbol))
+            prior = prior_row[1] if prior_row and prior_row[0] < int(ts) else None
             previous_lower, previous_band, current_band = _previous_band_is_lower(prior, score, distance_settings)
             abnormal=(int(ts), str(symbol)) in abnormal_keys
             cooldown=(int(ts), str(symbol)) in cooldown_keys
@@ -414,6 +416,7 @@ def run_entry_backtest(run_id:int)->list[dict]:
             reason = '' if ok else 'dynamic_threshold_no_new_positions' if not dynamic_result['allow_new_positions'] else 'scoring_rule_election_not_satisfied' if not election_result['qualified'] else 'market_filter_missing_or_blocked' if not market_ok else 'score_below_threshold' if not threshold_ok else 'abnormal_wick' if abnormal else 'cooldown' if cooldown else 'previous_score_band_lower_than_current' if previous_lower else distance_result['reason']
             if not ok and distance_result['reason'] and reason == '': reason = distance_result['reason']
             result.append({'decision_round_ts':ts,'symbol':symbol,'weighted_total_score':score,'is_openable':ok,'rejection_reason':reason, 'election_result': election_result, 'distance_result': distance_result, 'previous_total_score': prior, 'previous_score_band': previous_band, 'previous_score_band_lower': previous_lower, 'dynamic_threshold': dynamic_result['min_open_total_score'], 'dynamic_allow_new_positions': dynamic_result['allow_new_positions'], 'dynamic_policy': dynamic_result['policy'], 'dynamic_reason': dynamic_result['reason'], 'market_filter_available':market_row is not None, 'market_filter_allow_new_positions':bool(market_row[1]) if market_row else False, 'market_filter_reason':market_row[2] if market_row else 'market_filter_result_missing'})
+            previous_scores[str(symbol)] = (int(ts), int(score))
         _ensure_entry_schema(db)
         columns = {row[1] for row in db.execute('PRAGMA table_info(backtest_entry_signals)')}
         if 'election_result_json' not in columns:
