@@ -212,11 +212,18 @@ def build_backtest_response(run_id: int) -> dict:
         if run is None:
             return {}
         result = dict(run)
-        result["rows"] = [dict(r) for r in db.execute("SELECT * FROM backtest_signals WHERE run_id=? ORDER BY decision_round_ts,weighted_total_score DESC", (run_id,))]
-        result["entry_rows"] = [dict(r) for r in db.execute("SELECT * FROM backtest_entry_signals WHERE run_id=? ORDER BY decision_round_ts,weighted_total_score DESC", (run_id,))]
+        result["rows"] = [dict(r) for r in db.execute("SELECT decision_round_ts,COUNT(*) AS signal_count,MAX(weighted_total_score) AS highest_weighted_score FROM backtest_signals WHERE run_id=? GROUP BY decision_round_ts ORDER BY decision_round_ts", (run_id,))]
+        result["entry_rows"] = [dict(r) for r in db.execute("SELECT * FROM backtest_entry_signals WHERE run_id=? AND is_openable=1 ORDER BY decision_round_ts,weighted_total_score DESC", (run_id,))]
         result["dynamic_threshold_rounds"] = [dict(r) for r in db.execute("SELECT * FROM backtest_dynamic_threshold_rounds WHERE run_id=? ORDER BY decision_round_ts", (run_id,))]
         result["run_id"] = result.pop("id")
         return result
+
+def backtest_round_details(run_id: int, round_ts: int) -> dict:
+    with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db:
+        db.row_factory = sqlite3.Row
+        rows = [dict(r) for r in db.execute("SELECT * FROM backtest_signals WHERE run_id=? AND decision_round_ts=? ORDER BY weighted_total_score DESC,symbol", (run_id, round_ts))]
+        entries = [dict(r) for r in db.execute("SELECT * FROM backtest_entry_signals WHERE run_id=? AND decision_round_ts=? ORDER BY weighted_total_score DESC,symbol", (run_id, round_ts))]
+        return {"rows": rows, "entry_rows": entries}
 
 def latest_run() -> dict | None:
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db:
@@ -379,6 +386,7 @@ def run_entry_backtest(run_id:int)->list[dict]:
         cooldown_keys = set()
         distance_rows = {}
         previous_scores = {}
+        election_rounds = {}
         if timestamps and symbols:
             placeholders_ts = ",".join("?" for _ in timestamps)
             placeholders_symbol = ",".join("?" for _ in symbols)
@@ -402,7 +410,12 @@ def run_entry_backtest(run_id:int)->list[dict]:
             score_values = score_rows.get((int(ts), str(symbol)))
             rule_scores = {i: score_values[i-1] for i in range(1,19)} if score_values else {}
             market_row = market_rows.get(int(ts))
-            election_result = _evaluate_election(election, rule_scores, market_row[3] if market_row else None)
+            election_key = int(ts)
+            election_result = election_rounds.get(election_key)
+            if election_result is None:
+                election_result = {"market_delta": market_row[3] if market_row else None}
+                election_rounds[election_key] = election_result
+            election_result = _evaluate_election(election, rule_scores, election_result["market_delta"])
             dynamic_result = dynamic_rounds[ts]
             distance_result = _evaluate_distance(float(score), distance_rows.get((int(ts), str(symbol))), distance_settings)
             prior_row = previous_scores.get(str(symbol))

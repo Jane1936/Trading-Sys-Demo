@@ -3071,6 +3071,10 @@ def backtest_scoring_api():
         app.logger.exception("Backtest request failed unexpectedly")
         return jsonify({"error": "回测服务暂时不可用，请查看服务日志"}), 503
 
+@app.get("/api/backtest/<int:run_id>/round/<int:round_ts>")
+def backtest_round_details_api(run_id, round_ts):
+    return jsonify(backtest_system.backtest_round_details(run_id, round_ts))
+
 @app.get("/api/backtest/dynamic-threshold")
 def backtest_dynamic_threshold():
     return jsonify(backtest_system.dynamic_settings())
