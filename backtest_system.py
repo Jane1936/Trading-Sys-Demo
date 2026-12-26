@@ -9,7 +9,7 @@ from pathlib import Path
 import db_config
 from openable_symbol_settings import get_settings as get_openable_settings, _validate as validate_openable_settings
 from dynamic_open_threshold import DEFAULT_SETTINGS as DYNAMIC_DEFAULTS
-from scoring_rule_election import get_settings as get_rule_election_settings, CONFIG_KEYS, COMBINATION_MODES, RULE_STATUSES
+from scoring_rule_election import get_settings as get_rule_election_settings, apply_automation, CONFIG_KEYS, COMBINATION_MODES, RULE_STATUSES
 BACKTEST_DB_PATH=f"{db_config.DATA_DIR}/backtest.db"
 
 
@@ -98,6 +98,19 @@ def election_settings(items=None):
                     raise ValueError("规则状态必须是 required、optional 或 ignored")
             if not any(c["enabled"] for c in configs):
                 raise ValueError("至少启用一个评分规则选举配置")
+            automation = items.get("automation", {})
+            if not automation:
+                automation = {"enabled": False, "threshold_percent": -1.0, "config_key": "A"}
+            if not isinstance(automation, dict) or not isinstance(automation.get("enabled"), bool) or automation.get("config_key") not in CONFIG_KEYS:
+                raise ValueError("自动选举配置无效")
+            try:
+                threshold = float(automation.get("threshold_percent"))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("自动选举阈值必须是数字") from exc
+            if not -100 <= threshold <= 100:
+                raise ValueError("自动选举阈值必须在 -100 到 100 之间")
+            items = dict(items)
+            items["automation"] = {"enabled": automation["enabled"], "threshold_percent": threshold, "config_key": automation["config_key"]}
             db.execute("INSERT OR REPLACE INTO backtest_election_settings VALUES(1,?)", (json.dumps(items, ensure_ascii=False, sort_keys=True),))
         row = db.execute("SELECT config_json FROM backtest_election_settings WHERE id=1").fetchone()
     return json.loads(row[0]) if row else get_rule_election_settings(db_config.CONFIG_DB_PATH)
@@ -288,9 +301,10 @@ def _calculate_dynamic_rounds(db, run_id: int, rows: list[tuple], settings: dict
     return results
 
 
-def _evaluate_election(election: dict, rule_scores: dict[int, int | float | None]) -> dict:
+def _evaluate_election(election: dict, rule_scores: dict[int, int | float | None], market_delta=None) -> dict:
+    effective = apply_automation(election, None if market_delta is None else float(market_delta) * 100)
     results = []
-    for config in election.get("configurations", []):
+    for config in effective.get("configurations", []):
         if not config.get("enabled"):
             continue
         required = [r["rule_id"] for r in config.get("rules", []) if r.get("status") == "required"]
@@ -302,11 +316,13 @@ def _evaluate_election(election: dict, rule_scores: dict[int, int | float | None
                         "missing_required_rules": missing, "optional_hits": optional_hits,
                         "optional_min": int(config.get("optional_min", 0))})
     qualified = (all(item["qualified"] for item in results)
-                 if election.get("combination_mode") == "all"
+                 if effective.get("combination_mode") == "all"
                  else any(item["qualified"] for item in results))
     if not results:
         qualified = False
     return {"qualified": qualified, "configurations": results,
+            "automation_triggered": bool(effective.get("automation_triggered", False)),
+            "effective_configurations": [c["key"] for c in effective.get("configurations", []) if c.get("enabled")],
             "reason": "" if qualified else "scoring_rule_election_not_satisfied"}
 
 def _evaluate_distance(score, ratio, settings):
@@ -376,28 +392,31 @@ def run_entry_backtest(run_id:int)->list[dict]:
             distance_rows = {(int(row[0]), str(row[1])): row[2] for row in src.execute(
                 f"SELECT decision_round_ts,symbol,stop_loss_distance_ratio FROM symbol_scores_structural_stop_loss_distance WHERE decision_round_ts IN ({placeholders_ts}) AND symbol IN ({placeholders_symbol})", params).fetchall()}
             previous_rows = src.execute(
-                f"SELECT symbol,decision_round_ts,total_score FROM symbol_total_scores WHERE decision_round_ts < ? AND symbol IN ({placeholders_symbol}) ORDER BY symbol,decision_round_ts",
-                [max(timestamps), *symbols]).fetchall()
-            for row in previous_rows:
-                previous_scores.setdefault(str(row[0]), []).append((int(row[1]), int(row[2])))
+                f"SELECT t.symbol,t.decision_round_ts,t.total_score FROM symbol_total_scores t "
+                f"JOIN (SELECT symbol,MAX(decision_round_ts) AS decision_round_ts FROM symbol_total_scores "
+                f"WHERE decision_round_ts < ? AND symbol IN ({placeholders_symbol}) GROUP BY symbol) p "
+                f"ON p.symbol=t.symbol AND p.decision_round_ts=t.decision_round_ts",
+                [min(timestamps), *symbols]).fetchall()
+            previous_scores = {str(row[0]): (int(row[1]), int(row[2])) for row in previous_rows}
         for ts,symbol,score in rows:
             score_values = score_rows.get((int(ts), str(symbol)))
             rule_scores = {i: score_values[i-1] for i in range(1,19)} if score_values else {}
-            election_result = _evaluate_election(election, rule_scores)
+            market_row = market_rows.get(int(ts))
+            election_result = _evaluate_election(election, rule_scores, market_row[3] if market_row else None)
             dynamic_result = dynamic_rounds[ts]
             distance_result = _evaluate_distance(float(score), distance_rows.get((int(ts), str(symbol))), distance_settings)
-            history = previous_scores.get(str(symbol), [])
-            prior = next((value for round_ts, value in reversed(history) if round_ts < int(ts)), None)
+            prior_row = previous_scores.get(str(symbol))
+            prior = prior_row[1] if prior_row and prior_row[0] < int(ts) else None
             previous_lower, previous_band, current_band = _previous_band_is_lower(prior, score, distance_settings)
             abnormal=(int(ts), str(symbol)) in abnormal_keys
             cooldown=(int(ts), str(symbol)) in cooldown_keys
-            market_row = market_rows.get(int(ts))
             market_ok=market_row is not None and bool(market_row[1])
             threshold_ok = dynamic_result['min_open_total_score'] is None or score >= dynamic_result['min_open_total_score']
             ok=dynamic_result['allow_new_positions'] and threshold_ok and election_result['qualified'] and market_ok and not abnormal and not cooldown and distance_result['qualified'] and not previous_lower
             reason = '' if ok else 'dynamic_threshold_no_new_positions' if not dynamic_result['allow_new_positions'] else 'scoring_rule_election_not_satisfied' if not election_result['qualified'] else 'market_filter_missing_or_blocked' if not market_ok else 'score_below_threshold' if not threshold_ok else 'abnormal_wick' if abnormal else 'cooldown' if cooldown else 'previous_score_band_lower_than_current' if previous_lower else distance_result['reason']
             if not ok and distance_result['reason'] and reason == '': reason = distance_result['reason']
             result.append({'decision_round_ts':ts,'symbol':symbol,'weighted_total_score':score,'is_openable':ok,'rejection_reason':reason, 'election_result': election_result, 'distance_result': distance_result, 'previous_total_score': prior, 'previous_score_band': previous_band, 'previous_score_band_lower': previous_lower, 'dynamic_threshold': dynamic_result['min_open_total_score'], 'dynamic_allow_new_positions': dynamic_result['allow_new_positions'], 'dynamic_policy': dynamic_result['policy'], 'dynamic_reason': dynamic_result['reason'], 'market_filter_available':market_row is not None, 'market_filter_allow_new_positions':bool(market_row[1]) if market_row else False, 'market_filter_reason':market_row[2] if market_row else 'market_filter_result_missing'})
+            previous_scores[str(symbol)] = (int(ts), int(score))
         _ensure_entry_schema(db)
         columns = {row[1] for row in db.execute('PRAGMA table_info(backtest_entry_signals)')}
         if 'election_result_json' not in columns:
