@@ -9,7 +9,7 @@ from pathlib import Path
 import db_config
 from openable_symbol_settings import get_settings as get_openable_settings, _validate as validate_openable_settings
 from dynamic_open_threshold import DEFAULT_SETTINGS as DYNAMIC_DEFAULTS
-from scoring_rule_election import get_settings as get_rule_election_settings, CONFIG_KEYS, COMBINATION_MODES, RULE_STATUSES
+from scoring_rule_election import get_settings as get_rule_election_settings, apply_automation, CONFIG_KEYS, COMBINATION_MODES, RULE_STATUSES
 BACKTEST_DB_PATH=f"{db_config.DATA_DIR}/backtest.db"
 
 
@@ -98,6 +98,19 @@ def election_settings(items=None):
                     raise ValueError("规则状态必须是 required、optional 或 ignored")
             if not any(c["enabled"] for c in configs):
                 raise ValueError("至少启用一个评分规则选举配置")
+            automation = items.get("automation", {})
+            if not automation:
+                automation = {"enabled": False, "threshold_percent": -1.0, "config_key": "A"}
+            if not isinstance(automation, dict) or not isinstance(automation.get("enabled"), bool) or automation.get("config_key") not in CONFIG_KEYS:
+                raise ValueError("自动选举配置无效")
+            try:
+                threshold = float(automation.get("threshold_percent"))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("自动选举阈值必须是数字") from exc
+            if not -100 <= threshold <= 100:
+                raise ValueError("自动选举阈值必须在 -100 到 100 之间")
+            items = dict(items)
+            items["automation"] = {"enabled": automation["enabled"], "threshold_percent": threshold, "config_key": automation["config_key"]}
             db.execute("INSERT OR REPLACE INTO backtest_election_settings VALUES(1,?)", (json.dumps(items, ensure_ascii=False, sort_keys=True),))
         row = db.execute("SELECT config_json FROM backtest_election_settings WHERE id=1").fetchone()
     return json.loads(row[0]) if row else get_rule_election_settings(db_config.CONFIG_DB_PATH)
@@ -288,9 +301,10 @@ def _calculate_dynamic_rounds(db, run_id: int, rows: list[tuple], settings: dict
     return results
 
 
-def _evaluate_election(election: dict, rule_scores: dict[int, int | float | None]) -> dict:
+def _evaluate_election(election: dict, rule_scores: dict[int, int | float | None], market_delta=None) -> dict:
+    effective = apply_automation(election, None if market_delta is None else float(market_delta) * 100)
     results = []
-    for config in election.get("configurations", []):
+    for config in effective.get("configurations", []):
         if not config.get("enabled"):
             continue
         required = [r["rule_id"] for r in config.get("rules", []) if r.get("status") == "required"]
@@ -302,11 +316,13 @@ def _evaluate_election(election: dict, rule_scores: dict[int, int | float | None
                         "missing_required_rules": missing, "optional_hits": optional_hits,
                         "optional_min": int(config.get("optional_min", 0))})
     qualified = (all(item["qualified"] for item in results)
-                 if election.get("combination_mode") == "all"
+                 if effective.get("combination_mode") == "all"
                  else any(item["qualified"] for item in results))
     if not results:
         qualified = False
     return {"qualified": qualified, "configurations": results,
+            "automation_triggered": bool(effective.get("automation_triggered", False)),
+            "effective_configurations": [c["key"] for c in effective.get("configurations", []) if c.get("enabled")],
             "reason": "" if qualified else "scoring_rule_election_not_satisfied"}
 
 def _evaluate_distance(score, ratio, settings):
@@ -383,7 +399,8 @@ def run_entry_backtest(run_id:int)->list[dict]:
         for ts,symbol,score in rows:
             score_values = score_rows.get((int(ts), str(symbol)))
             rule_scores = {i: score_values[i-1] for i in range(1,19)} if score_values else {}
-            election_result = _evaluate_election(election, rule_scores)
+            market_row = market_rows.get(int(ts))
+            election_result = _evaluate_election(election, rule_scores, market_row[3] if market_row else None)
             dynamic_result = dynamic_rounds[ts]
             distance_result = _evaluate_distance(float(score), distance_rows.get((int(ts), str(symbol))), distance_settings)
             history = previous_scores.get(str(symbol), [])
@@ -391,7 +408,6 @@ def run_entry_backtest(run_id:int)->list[dict]:
             previous_lower, previous_band, current_band = _previous_band_is_lower(prior, score, distance_settings)
             abnormal=(int(ts), str(symbol)) in abnormal_keys
             cooldown=(int(ts), str(symbol)) in cooldown_keys
-            market_row = market_rows.get(int(ts))
             market_ok=market_row is not None and bool(market_row[1])
             threshold_ok = dynamic_result['min_open_total_score'] is None or score >= dynamic_result['min_open_total_score']
             ok=dynamic_result['allow_new_positions'] and threshold_ok and election_result['qualified'] and market_ok and not abnormal and not cooldown and distance_result['qualified'] and not previous_lower
