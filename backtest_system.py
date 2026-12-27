@@ -245,15 +245,21 @@ def backtest_round_details(run_id: int, round_ts: int) -> dict:
         source = Path(db_config.SCORING_DB_PATH).resolve().as_uri() + "?mode=ro"
         symbols = [r["symbol"] for r in rows]
         scores = {}
+        er_values = {}
         if symbols:
             marks = ",".join("?" for _ in symbols)
             cols = ",".join(f"rule{i}_score" for i in range(1, 19))
             with closing(sqlite3.connect(source, uri=True)) as src:
                 scores = {str(r[0]): r[1:] for r in src.execute(f"SELECT symbol,{cols} FROM symbol_total_scores WHERE decision_round_ts=? AND symbol IN ({marks})", [round_ts, *symbols]).fetchall()}
+                cache = src.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rule10_er_cache'").fetchone()
+                if cache:
+                    er_values = {str(r[0]): r[1] for r in src.execute(f"SELECT symbol,er FROM rule10_er_cache WHERE decision_round_ts=? AND symbol IN ({marks})", [round_ts, *symbols]).fetchall()}
         for row in rows:
             values = scores.get(str(row["symbol"]), ())
             for index in range(1, 19):
                 raw_score = values[index - 1] if len(values) >= index else None
+                if index == 10 and str(row["symbol"]) in er_values:
+                    raw_score = 5 if er_values[str(row["symbol"])] is not None and float(er_values[str(row["symbol"])]) >= 0.7 else 0
                 # Detail rows show the score used by this backtest snapshot,
                 # rather than the production rule's historical point value.
                 row[f"rule{index}_score"] = (
