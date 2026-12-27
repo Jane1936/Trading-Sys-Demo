@@ -1118,6 +1118,9 @@ class ScoringSystem:
             conn.commit()
             self._active_round_conn = conn
             self._save_rule10_er_cache(candidates, decision_round_ts, now_ms, conn)
+            # ER cache persistence is a separate bulk write. Commit it before
+            # the existing per-batch BEGIN IMMEDIATE transaction boundary.
+            conn.commit()
             # Rule 11 uses the same ALLUSDT benchmark for every symbol in a
             # round.  Compute it once and pass the immutable value down to
             # each per-symbol scorer.
@@ -1177,16 +1180,17 @@ class ScoringSystem:
         """Persist the independent ER rule using only closed UTC 15m candles."""
         if not symbols:
             return
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_klines_15m_symbol_open_time "
-            "ON klines_15m(symbol, open_time DESC)"
-        )
-        marks = ",".join("?" for _ in symbols)
         rows = conn.execute(
-            f"SELECT symbol, close FROM klines_15m "
-            f"WHERE open_time < ? AND symbol IN ({marks}) "
-            "ORDER BY symbol ASC, open_time DESC",
-            [int(decision_round_ts), *symbols],
+            """SELECT symbol, close FROM (
+                SELECT symbol, close,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY symbol ORDER BY open_time DESC
+                       ) AS candle_rank
+                FROM klines_15m
+                WHERE open_time < ?
+            ) WHERE candle_rank <= 4
+            ORDER BY symbol ASC, candle_rank ASC""",
+            (int(decision_round_ts),),
         ).fetchall()
         closes_by_symbol: dict[str, list[float]] = {}
         for row in rows:
