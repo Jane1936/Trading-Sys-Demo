@@ -170,6 +170,10 @@ def run_backtest(start_ts: int, end_ts: int, weights: dict[int, int]) -> dict:
         if 'openable_settings_json' not in run_columns:
             out.execute('ALTER TABLE backtest_runs ADD COLUMN openable_settings_json TEXT')
         out.execute('CREATE TABLE IF NOT EXISTS backtest_signals (run_id INTEGER, decision_round_ts INTEGER, symbol TEXT, raw_total_score INTEGER, weighted_total_score REAL, is_open_signal INTEGER, PRIMARY KEY(run_id,decision_round_ts,symbol))')
+        signal_columns = {row[1] for row in out.execute('PRAGMA table_info(backtest_signals)')}
+        for name, definition in (("rule10_er", "REAL"), ("rule10_source_ts", "INTEGER"), ("rule10_score", "INTEGER")):
+            if name not in signal_columns:
+                out.execute(f'ALTER TABLE backtest_signals ADD COLUMN {name} {definition}')
         out.execute('CREATE TABLE IF NOT EXISTS backtest_entry_signals (run_id INTEGER,decision_round_ts INTEGER,symbol TEXT,weighted_total_score REAL,is_openable INTEGER,rejection_reason TEXT,PRIMARY KEY(run_id,decision_round_ts,symbol))')
         out.execute('CREATE INDEX IF NOT EXISTS idx_backtest_signals_run_round ON backtest_signals(run_id, decision_round_ts, weighted_total_score DESC)')
         out.execute('CREATE INDEX IF NOT EXISTS idx_backtest_entry_run_round ON backtest_entry_signals(run_id, decision_round_ts, weighted_total_score DESC)')
@@ -178,15 +182,24 @@ def run_backtest(start_ts: int, end_ts: int, weights: dict[int, int]) -> dict:
         run_id=out.execute('INSERT INTO backtest_runs (started_at,start_ts,end_ts,weights_json,election_config_json,openable_settings_json) VALUES(?,?,?,?,?,?)',(int(time.time()*1000),start_ts,end_ts,json.dumps({"mode": "nonzero_hit_v1", "scores": weights}, sort_keys=True),json.dumps(election_snapshot, sort_keys=True),json.dumps(openable_snapshot, ensure_ascii=False, sort_keys=True))).lastrowid
         cols=', '.join(f'rule{i}_score' for i in range(1,19))
         signals = 0
-        rows=src.execute(f'SELECT symbol,decision_round_ts,total_score,{cols} FROM symbol_total_scores WHERE decision_round_ts BETWEEN ? AND ? ORDER BY decision_round_ts,total_score DESC,symbol',(start_ts,end_ts))
+        cache_exists = src.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rule10_er_cache'").fetchone()
+        er_join = "LEFT JOIN rule10_er_cache AS e ON e.symbol=t.symbol AND e.decision_round_ts=t.decision_round_ts" if cache_exists else ""
+        er_column = "e.er AS rule10_er" if cache_exists else "NULL AS rule10_er"
+        rows=src.execute(f'''SELECT t.symbol,t.decision_round_ts,t.total_score,{cols},{er_column}
+            FROM symbol_total_scores AS t {er_join}
+            WHERE t.decision_round_ts BETWEEN ? AND ?
+            ORDER BY t.decision_round_ts,t.total_score DESC,t.symbol''',(start_ts,end_ts))
         signal_values = []
         for row in rows:
             # Historical zero cannot distinguish a miss from a zero-point hit.
-            score = sum(weights[i] for i, value in enumerate(row[3:], 1)
+            values = list(row[3:21])
+            er_score = 5 if row[21] is not None and float(row[21]) >= 0.7 else 0
+            values[9] = er_score
+            score = sum(weights[i] for i, value in enumerate(values, 1)
                         if value is not None and value != 0)
             signals += int(score > 0)
-            signal_values.append((run_id,row[1],row[0],row[2],score,int(score>0)))
-        out.executemany('INSERT INTO backtest_signals (run_id,decision_round_ts,symbol,raw_total_score,weighted_total_score,is_open_signal) VALUES(?,?,?,?,?,?)', signal_values)
+            signal_values.append((run_id,row[1],row[0],row[2],score,int(score>0),row[21],row[1],er_score))
+        out.executemany('INSERT INTO backtest_signals (run_id,decision_round_ts,symbol,raw_total_score,weighted_total_score,is_open_signal,rule10_er,rule10_source_ts,rule10_score) VALUES(?,?,?,?,?,?,?,?,?)', signal_values)
     return {'run_id':run_id,'signals':signals,'start_ts':start_ts,'end_ts':end_ts}
 def latest_results(run_id:int)->list[dict]:
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as conn:
@@ -225,19 +238,36 @@ def build_backtest_response(run_id: int) -> dict:
 def backtest_round_details(run_id: int, round_ts: int) -> dict:
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db:
         db.row_factory = sqlite3.Row
+        run = db.execute("SELECT weights_json FROM backtest_runs WHERE id=?", (run_id,)).fetchone()
+        snapshot = json.loads(run[0]) if run and run[0] else {}
+        configured_weights = {int(k): int(v) for k, v in snapshot.get("scores", {}).items()}
         rows = [dict(r) for r in db.execute("SELECT * FROM backtest_signals WHERE run_id=? AND decision_round_ts=? ORDER BY weighted_total_score DESC,symbol", (run_id, round_ts))]
         source = Path(db_config.SCORING_DB_PATH).resolve().as_uri() + "?mode=ro"
         symbols = [r["symbol"] for r in rows]
         scores = {}
+        er_values = {}
         if symbols:
             marks = ",".join("?" for _ in symbols)
             cols = ",".join(f"rule{i}_score" for i in range(1, 19))
             with closing(sqlite3.connect(source, uri=True)) as src:
                 scores = {str(r[0]): r[1:] for r in src.execute(f"SELECT symbol,{cols} FROM symbol_total_scores WHERE decision_round_ts=? AND symbol IN ({marks})", [round_ts, *symbols]).fetchall()}
+                cache = src.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rule10_er_cache'").fetchone()
+                if cache:
+                    er_values = {str(r[0]): r[1] for r in src.execute(f"SELECT symbol,er FROM rule10_er_cache WHERE decision_round_ts=? AND symbol IN ({marks})", [round_ts, *symbols]).fetchall()}
         for row in rows:
             values = scores.get(str(row["symbol"]), ())
             for index in range(1, 19):
-                row[f"rule{index}_score"] = values[index - 1] if len(values) >= index else None
+                raw_score = values[index - 1] if len(values) >= index else None
+                if index == 10 and str(row["symbol"]) in er_values:
+                    raw_score = 5 if er_values[str(row["symbol"])] is not None and float(er_values[str(row["symbol"])]) >= 0.7 else 0
+                # Detail rows show the score used by this backtest snapshot,
+                # rather than the production rule's historical point value.
+                row[f"rule{index}_score"] = (
+                    configured_weights[index] if raw_score not in (None, 0) and index in configured_weights
+                    else 0 if raw_score is not None else None
+                )
+            if row.get("rule10_score") is not None:
+                row["rule10_score"] = int(row["rule10_score"])
         entries = [dict(r) for r in db.execute("SELECT * FROM backtest_entry_signals WHERE run_id=? AND decision_round_ts=? ORDER BY weighted_total_score DESC,symbol", (run_id, round_ts))]
         return {"rows": rows, "entry_rows": entries}
 
