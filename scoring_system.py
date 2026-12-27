@@ -1175,14 +1175,27 @@ class ScoringSystem:
         self, symbols: list[str], decision_round_ts: int, calculated_at: int, conn: sqlite3.Connection
     ) -> None:
         """Persist the independent ER rule using only closed UTC 15m candles."""
+        if not symbols:
+            return
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_klines_15m_symbol_open_time "
+            "ON klines_15m(symbol, open_time DESC)"
+        )
+        marks = ",".join("?" for _ in symbols)
+        rows = conn.execute(
+            f"SELECT symbol, close FROM klines_15m "
+            f"WHERE open_time < ? AND symbol IN ({marks}) "
+            "ORDER BY symbol ASC, open_time DESC",
+            [int(decision_round_ts), *symbols],
+        ).fetchall()
+        closes_by_symbol: dict[str, list[float]] = {}
+        for row in rows:
+            values = closes_by_symbol.setdefault(str(row[0]), [])
+            if len(values) < 4 and row[1] is not None:
+                values.append(float(row[1]))
         records = []
         for symbol in symbols:
-            rows = conn.execute(
-                "SELECT close FROM klines_15m WHERE symbol = ? AND open_time < ? "
-                "ORDER BY open_time DESC LIMIT 4",
-                (symbol, int(decision_round_ts)),
-            ).fetchall()
-            closes = [float(row[0]) for row in rows if row[0] is not None]
+            closes = closes_by_symbol.get(symbol, [])
             er, score = self._calculate_rule10_er(closes)
             values = [*([*closes, None, None, None, None][:4])]
             values += [er, score, calculated_at]
