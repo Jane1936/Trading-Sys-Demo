@@ -226,6 +226,18 @@ def backtest_round_details(run_id: int, round_ts: int) -> dict:
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db:
         db.row_factory = sqlite3.Row
         rows = [dict(r) for r in db.execute("SELECT * FROM backtest_signals WHERE run_id=? AND decision_round_ts=? ORDER BY weighted_total_score DESC,symbol", (run_id, round_ts))]
+        source = Path(db_config.SCORING_DB_PATH).resolve().as_uri() + "?mode=ro"
+        symbols = [r["symbol"] for r in rows]
+        scores = {}
+        if symbols:
+            marks = ",".join("?" for _ in symbols)
+            cols = ",".join(f"rule{i}_score" for i in range(1, 19))
+            with closing(sqlite3.connect(source, uri=True)) as src:
+                scores = {str(r[0]): r[1:] for r in src.execute(f"SELECT symbol,{cols} FROM symbol_total_scores WHERE decision_round_ts=? AND symbol IN ({marks})", [round_ts, *symbols]).fetchall()}
+        for row in rows:
+            values = scores.get(str(row["symbol"]), ())
+            for index in range(1, 19):
+                row[f"rule{index}_score"] = values[index - 1] if len(values) >= index else None
         entries = [dict(r) for r in db.execute("SELECT * FROM backtest_entry_signals WHERE run_id=? AND decision_round_ts=? ORDER BY weighted_total_score DESC,symbol", (run_id, round_ts))]
         return {"rows": rows, "entry_rows": entries}
 
