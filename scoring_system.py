@@ -558,6 +558,21 @@ class ScoringSystem:
 
     def init_table(self) -> None:
         with self._connect_writer() as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS rule10_er_cache (
+                    symbol TEXT NOT NULL,
+                    decision_round_ts INTEGER NOT NULL,
+                    c0 REAL,
+                    c1 REAL,
+                    c2 REAL,
+                    c3 REAL,
+                    er REAL,
+                    score INTEGER NOT NULL,
+                    calculated_at INTEGER NOT NULL,
+                    PRIMARY KEY(symbol, decision_round_ts)
+                )
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_rule10_er_cache_round ON rule10_er_cache(decision_round_ts, symbol)")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS symbol_scores (
@@ -1102,6 +1117,7 @@ class ScoringSystem:
             self._install_round_snapshot(conn, snapshot)
             conn.commit()
             self._active_round_conn = conn
+            self._save_rule10_er_cache(candidates, decision_round_ts, now_ms, conn)
             # Rule 11 uses the same ALLUSDT benchmark for every symbol in a
             # round.  Compute it once and pass the immutable value down to
             # each per-symbol scorer.
@@ -1145,6 +1161,42 @@ class ScoringSystem:
             conn.close()
         self.persist_total_scores_for_round(decision_round_ts=decision_round_ts, updated_at=now_ms)
         return results
+
+    @staticmethod
+    def _calculate_rule10_er(closes: list[float]) -> tuple[float | None, int]:
+        if len(closes) < 4:
+            return None, 0
+        c0, c1, c2, c3 = closes[:4]
+        denominator = abs(c0 - c1) + abs(c1 - c2) + abs(c2 - c3)
+        er = (c0 - c3) / denominator if denominator else 0.0
+        return er, 5 if er >= 0.7 else 0
+
+    def _save_rule10_er_cache(
+        self, symbols: list[str], decision_round_ts: int, calculated_at: int, conn: sqlite3.Connection
+    ) -> None:
+        """Persist the independent ER rule using only closed UTC 15m candles."""
+        records = []
+        for symbol in symbols:
+            rows = conn.execute(
+                "SELECT close FROM klines_15m WHERE symbol = ? AND open_time < ? "
+                "ORDER BY open_time DESC LIMIT 4",
+                (symbol, int(decision_round_ts)),
+            ).fetchall()
+            closes = [float(row[0]) for row in rows if row[0] is not None]
+            er, score = self._calculate_rule10_er(closes)
+            values = [*([*closes, None, None, None, None][:4])]
+            values += [er, score, calculated_at]
+            records.append((symbol, decision_round_ts, *values))
+        if records:
+            conn.executemany(
+                """INSERT INTO rule10_er_cache
+                (symbol, decision_round_ts, c0, c1, c2, c3, er, score, calculated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(symbol, decision_round_ts) DO UPDATE SET
+                  c0=excluded.c0, c1=excluded.c1, c2=excluded.c2, c3=excluded.c3,
+                  er=excluded.er, score=excluded.score, calculated_at=excluded.calculated_at""",
+                records,
+            )
 
     def _score_symbol(
         self,
