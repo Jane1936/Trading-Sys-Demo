@@ -238,6 +238,9 @@ def build_backtest_response(run_id: int) -> dict:
 def backtest_round_details(run_id: int, round_ts: int) -> dict:
     with closing(sqlite3.connect(BACKTEST_DB_PATH)) as db:
         db.row_factory = sqlite3.Row
+        run = db.execute("SELECT weights_json FROM backtest_runs WHERE id=?", (run_id,)).fetchone()
+        snapshot = json.loads(run[0]) if run and run[0] else {}
+        configured_weights = {int(k): int(v) for k, v in snapshot.get("scores", {}).items()}
         rows = [dict(r) for r in db.execute("SELECT * FROM backtest_signals WHERE run_id=? AND decision_round_ts=? ORDER BY weighted_total_score DESC,symbol", (run_id, round_ts))]
         source = Path(db_config.SCORING_DB_PATH).resolve().as_uri() + "?mode=ro"
         symbols = [r["symbol"] for r in rows]
@@ -250,7 +253,15 @@ def backtest_round_details(run_id: int, round_ts: int) -> dict:
         for row in rows:
             values = scores.get(str(row["symbol"]), ())
             for index in range(1, 19):
-                row[f"rule{index}_score"] = values[index - 1] if len(values) >= index else None
+                raw_score = values[index - 1] if len(values) >= index else None
+                # Detail rows show the score used by this backtest snapshot,
+                # rather than the production rule's historical point value.
+                row[f"rule{index}_score"] = (
+                    configured_weights[index] if raw_score not in (None, 0) and index in configured_weights
+                    else 0 if raw_score is not None else None
+                )
+            if row.get("rule10_score") is not None:
+                row["rule10_score"] = int(row["rule10_score"])
         entries = [dict(r) for r in db.execute("SELECT * FROM backtest_entry_signals WHERE run_id=? AND decision_round_ts=? ORDER BY weighted_total_score DESC,symbol", (run_id, round_ts))]
         return {"rows": rows, "entry_rows": entries}
 
