@@ -1118,6 +1118,9 @@ class ScoringSystem:
             conn.commit()
             self._active_round_conn = conn
             self._save_rule10_er_cache(candidates, decision_round_ts, now_ms, conn)
+            # ER cache persistence is a separate bulk write. Commit it before
+            # the existing per-batch BEGIN IMMEDIATE transaction boundary.
+            conn.commit()
             # Rule 11 uses the same ALLUSDT benchmark for every symbol in a
             # round.  Compute it once and pass the immutable value down to
             # each per-symbol scorer.
@@ -1175,14 +1178,28 @@ class ScoringSystem:
         self, symbols: list[str], decision_round_ts: int, calculated_at: int, conn: sqlite3.Connection
     ) -> None:
         """Persist the independent ER rule using only closed UTC 15m candles."""
+        if not symbols:
+            return
+        rows = conn.execute(
+            """SELECT symbol, close FROM (
+                SELECT symbol, close,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY symbol ORDER BY open_time DESC
+                       ) AS candle_rank
+                FROM klines_15m
+                WHERE open_time < ?
+            ) WHERE candle_rank <= 4
+            ORDER BY symbol ASC, candle_rank ASC""",
+            (int(decision_round_ts),),
+        ).fetchall()
+        closes_by_symbol: dict[str, list[float]] = {}
+        for row in rows:
+            values = closes_by_symbol.setdefault(str(row[0]), [])
+            if len(values) < 4 and row[1] is not None:
+                values.append(float(row[1]))
         records = []
         for symbol in symbols:
-            rows = conn.execute(
-                "SELECT close FROM klines_15m WHERE symbol = ? AND open_time < ? "
-                "ORDER BY open_time DESC LIMIT 4",
-                (symbol, int(decision_round_ts)),
-            ).fetchall()
-            closes = [float(row[0]) for row in rows if row[0] is not None]
+            closes = closes_by_symbol.get(symbol, [])
             er, score = self._calculate_rule10_er(closes)
             values = [*([*closes, None, None, None, None][:4])]
             values += [er, score, calculated_at]
